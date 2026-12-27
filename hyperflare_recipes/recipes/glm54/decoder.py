@@ -450,6 +450,9 @@ class PreparedGlm54DecoderLayer:
         extra_slots: torch.Tensor | None = None,
         num_valid_tokens: torch.Tensor | None = None,
         token_scale: torch.Tensor | None = None,
+        prev_end_sp: torch.Tensor | None = None,
+        end_sp_override: torch.Tensor | None = None,
+        skip_kv_recon: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return self.forward(
             hidden,
@@ -463,6 +466,9 @@ class PreparedGlm54DecoderLayer:
             extra_slots=extra_slots,
             num_valid_tokens=num_valid_tokens,
             token_scale=token_scale,
+            prev_end_sp=prev_end_sp,
+            end_sp_override=end_sp_override,
+            skip_kv_recon=skip_kv_recon,
         )
 
     def forward(
@@ -479,6 +485,9 @@ class PreparedGlm54DecoderLayer:
         extra_slots: torch.Tensor | None = None,
         num_valid_tokens: torch.Tensor | None = None,
         token_scale: torch.Tensor | None = None,
+        prev_end_sp: torch.Tensor | None = None,
+        end_sp_override: torch.Tensor | None = None,
+        skip_kv_recon: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run one pre-norm attention + MLP residual step and return ``(hidden, topk, selected_lengths)``."""
         if self._functional:
@@ -494,6 +503,9 @@ class PreparedGlm54DecoderLayer:
                 reuse_topk=reuse_topk,
                 extra_cache=extra_cache,
                 extra_slots=extra_slots,
+                prev_end_sp=prev_end_sp,
+                end_sp_override=end_sp_override,
+                skip_kv_recon=skip_kv_recon,
             )
 
             if self.fused_attention_reduce:

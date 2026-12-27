@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import triton
@@ -319,13 +319,37 @@ def filter_global_to_local_physical(
 
 
 class _DeclarationBuffers:
-    """Lightweight allocation helper for PreparedOwnerTopK declaration-only tensors."""
+    """Shared declaration-only tensor cache for PreparedOwnerTopK across all layers and graphs.
 
-    def __init__(self, device) -> None:
+    Each call within one operator advances ``_seq`` so distinct operands of a single
+    operator never alias, while every layer and graph with the same ``prefix`` reuses
+    the exact same backing storage (keeping total declaration memory ~12 MiB instead
+    of scaling with ``layers * graphs``).
+    """
+
+    def __init__(
+        self,
+        device,
+        *,
+        examples: dict[tuple[object, ...], torch.Tensor] | None = None,
+        prefix: str = "",
+    ) -> None:
         self.device = torch.device(device)
+        self._examples = examples
+        self._prefix = prefix
+        self._seq = 0
 
     def zeros(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-        return torch.zeros(shape, dtype=dtype, device=self.device)
+        seq = self._seq
+        self._seq += 1
+        if self._examples is None:
+            return torch.zeros(shape, dtype=dtype, device=self.device)
+        key = (self._prefix, seq, tuple(shape), dtype)
+        buf = self._examples.get(key)
+        if buf is None:
+            buf = torch.zeros(shape, dtype=dtype, device=self.device)
+            self._examples[key] = buf
+        return buf
 
 
 class PreparedGlm54DCPTopK:
@@ -351,7 +375,11 @@ class PreparedGlm54DCPTopK:
         if self.shards.world <= 1 or self.shards.index is None:
             raise ValueError("PreparedGlm54DCPTopK requires enabled DCPShards (world > 1)")
         self.tile_rows = min(self.rows, int(owner_runtime.max_rows))
-        buffers = _DeclarationBuffers(device)
+        buffers = _DeclarationBuffers(
+            device,
+            examples=dcp.declaration_examples,
+            prefix=f"dcp_topk.{self.tile_rows}.{self.topk}",
+        )
         local_ids = buffers.zeros((self.tile_rows, self.topk), torch.int32)
         local_scores = buffers.zeros((self.tile_rows, self.topk), torch.float32)
         active = buffers.zeros((self.tile_rows,), torch.bool)
@@ -465,6 +493,41 @@ class Glm54DCPContext:
     head_allgather: object
     coordinator: object
     subgroup_closer: ProcessGroupCloser | None = None
+    declaration_examples: dict[tuple[object, ...], torch.Tensor] = field(
+        default_factory=dict, compare=False, repr=False
+    )
+
+    def shared_declaration_tensor(
+        self,
+        key: str,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        device,
+        *,
+        max_shape: tuple[int, ...] | None = None,
+    ) -> torch.Tensor:
+        """Return a contiguous view of a shared declaration-only staging tensor.
+
+        Reused across all 78 layers and all 74 graphs during declaration and tuning,
+        then released via ``release_declaration_examples()`` after ``session.tune()``.
+        """
+        import math
+
+        backing_shape = shape if max_shape is None else max_shape
+        need = math.prod(shape)
+        cap = math.prod(backing_shape)
+        if need > cap:
+            raise ValueError(f"shared declaration tensor {key!r}: shape {shape} exceeds max_shape {backing_shape}")
+        cache_key = ("decl", key, dtype, str(torch.device(device)))
+        backing = self.declaration_examples.get(cache_key)
+        if backing is None or backing.numel() < need:
+            backing = torch.zeros((max(cap, need),), dtype=dtype, device=device)
+            self.declaration_examples[cache_key] = backing
+        return backing[:need].view(shape)
+
+    def release_declaration_examples(self) -> None:
+        """Drop shared declaration-only tensors once kernel tuning has finished."""
+        self.declaration_examples.clear()
 
     @property
     def degree(self) -> int:

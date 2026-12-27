@@ -387,6 +387,14 @@ def test_dcp3_subgroup_head_widths_and_parameter_validation():
     assert ctx_obj.capture_collectives() == (t_ag, t_head)
     assert ctx_obj.close_resources() == (t_owner, t_ag, t_head, pg_closer)
 
+    # Shared declaration staging reuses one backing allocation across layers and graph sizes.
+    b256 = ctx_obj.shared_declaration_tensor("mla.dcp_lse_rec", (3, 256, 128), torch.bfloat16, "cpu", max_shape=(3, 256, 128))
+    b64 = ctx_obj.shared_declaration_tensor("mla.dcp_lse_rec", (3, 64, 128), torch.bfloat16, "cpu", max_shape=(3, 256, 128))
+    assert b64.is_contiguous() and b64.shape == (3, 64, 128)
+    assert b64.data_ptr() == b256.data_ptr()
+    ctx_obj.release_declaration_examples()
+    assert len(ctx_obj.declaration_examples) == 0
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel and b12x checks")
 def test_dcp3_filter_kernel_and_variable_exchange_cuda(monkeypatch):

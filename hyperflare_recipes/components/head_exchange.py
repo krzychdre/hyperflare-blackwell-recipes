@@ -431,6 +431,7 @@ class PreparedVariableHeadGather:
         session,
         coordinator,
         name: str,
+        staging: tuple[torch.Tensor | None, torch.Tensor] | None = None,
     ) -> None:
         from hyperflare_recipes.components.collectives import PreparedAllGather
         from ignition.preparation.tuning import register_finalizer
@@ -466,14 +467,43 @@ class PreparedVariableHeadGather:
         self._functional = False
 
         self.output: torch.Tensor | None = output
-        self.send: torch.Tensor | None = (
-            query
-            if my_heads == max_heads
-            else torch.zeros((rows, max_heads, dim), dtype=torch.bfloat16, device=query.device)
-        )
-        self.received: torch.Tensor | None = torch.zeros(
-            (3, rows, max_heads, dim), dtype=torch.bfloat16, device=query.device
-        )
+        if staging is not None:
+            send_buf, rec_buf = staging
+            if my_heads == max_heads:
+                self.send = query
+            else:
+                if (
+                    send_buf is None
+                    or tuple(send_buf.shape) != (rows, max_heads, dim)
+                    or send_buf.dtype != torch.bfloat16
+                    or not send_buf.is_contiguous()
+                    or send_buf.device != query.device
+                ):
+                    raise ValueError(
+                        f"PreparedVariableHeadGather staging send must be contiguous BF16 "
+                        f"({rows}, {max_heads}, {dim})"
+                    )
+                self.send = send_buf
+            if (
+                tuple(rec_buf.shape) != (3, rows, max_heads, dim)
+                or rec_buf.dtype != torch.bfloat16
+                or not rec_buf.is_contiguous()
+                or rec_buf.device != query.device
+            ):
+                raise ValueError(
+                    f"PreparedVariableHeadGather staging received must be contiguous BF16 "
+                    f"(3, {rows}, {max_heads}, {dim})"
+                )
+            self.received = rec_buf
+        else:
+            self.send = (
+                query
+                if my_heads == max_heads
+                else torch.zeros((rows, max_heads, dim), dtype=torch.bfloat16, device=query.device)
+            )
+            self.received = torch.zeros(
+                (3, rows, max_heads, dim), dtype=torch.bfloat16, device=query.device
+            )
         self.gather = PreparedAllGather(
             self.send,
             self.received,
@@ -588,6 +618,7 @@ class PreparedVariableLseReduceScatter:
         session,
         coordinator,
         name: str,
+        staging: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         from hyperflare_recipes.components.collectives import PreparedAllGather
         from ignition.preparation.tuning import register_finalizer
@@ -630,10 +661,29 @@ class PreparedVariableLseReduceScatter:
         self._functional = False
 
         self.output: torch.Tensor | None = output
-        self.send: torch.Tensor | None = torch.zeros((rows, self.width), dtype=torch.bfloat16, device=partial.device)
-        self.received: torch.Tensor | None = torch.zeros(
-            (3, rows, self.width), dtype=torch.bfloat16, device=partial.device
-        )
+        if staging is not None:
+            send_buf, rec_buf = staging
+            if (
+                tuple(send_buf.shape) != (rows, self.width)
+                or send_buf.dtype != torch.bfloat16
+                or not send_buf.is_contiguous()
+                or send_buf.device != partial.device
+                or tuple(rec_buf.shape) != (3, rows, self.width)
+                or rec_buf.dtype != torch.bfloat16
+                or not rec_buf.is_contiguous()
+                or rec_buf.device != partial.device
+            ):
+                raise ValueError(
+                    f"PreparedVariableLseReduceScatter staging must be contiguous BF16 "
+                    f"send ({rows}, {self.width}) and received (3, {rows}, {self.width})"
+                )
+            self.send = send_buf
+            self.received = rec_buf
+        else:
+            self.send = torch.zeros((rows, self.width), dtype=torch.bfloat16, device=partial.device)
+            self.received = torch.zeros(
+                (3, rows, self.width), dtype=torch.bfloat16, device=partial.device
+            )
         self.gather = PreparedAllGather(
             self.send,
             self.received,

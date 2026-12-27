@@ -1375,6 +1375,8 @@ def prepare_rank(
         transient_tune = transient_storage_context(core_storage)
         with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
             tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
+        if dcp_context is not None:
+            dcp_context.release_declaration_examples()
         torch.cuda.empty_cache()
 
         from hyperflare_recipes.components.expert_overlap import (

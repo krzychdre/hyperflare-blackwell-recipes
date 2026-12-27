@@ -19,6 +19,7 @@ from flashinfer.triton.norm import rms_norm
 from hyperflare_recipes.components.head_exchange import (
     PreparedVariableHeadGather,
     PreparedVariableLseReduceScatter,
+    variable_pack_width,
 )
 from hyperflare_recipes.components.linear import BatchedUnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.sparse_mla import PreparedGlmNsaLatentCacheWriter, PreparedSparseMLA
@@ -708,20 +709,60 @@ class PreparedGlm54MLA:
                 )
             self.dcp_total_heads = sum(self.dcp_head_widths)
             self.dcp_slice_rows = min(rows, DCP_SLICE_ROWS)
-            self._dcp_q_buf = torch.zeros(
+            max_h = max(self.dcp_head_widths)
+            lse_w = variable_pack_width(self.dcp_head_widths, KV_LORA_RANK)
+            self._dcp_q_buf = dcp.shared_declaration_tensor(
+                "mla.dcp_q",
                 (self.dcp_slice_rows, self.dcp_total_heads, ABSORBED_HEAD_DIM),
-                dtype=torch.bfloat16,
-                device=device,
+                torch.bfloat16,
+                device,
+                max_shape=(DCP_SLICE_ROWS, self.dcp_total_heads, ABSORBED_HEAD_DIM),
             )
-            self._dcp_partial_buf = torch.zeros(
+            self._dcp_partial_buf = dcp.shared_declaration_tensor(
+                "mla.dcp_partial",
                 (self.dcp_slice_rows, self.dcp_total_heads, KV_LORA_RANK),
-                dtype=torch.bfloat16,
-                device=device,
+                torch.bfloat16,
+                device,
+                max_shape=(DCP_SLICE_ROWS, self.dcp_total_heads, KV_LORA_RANK),
             )
-            self._dcp_lse_buf = torch.zeros(
+            self._dcp_lse_buf = dcp.shared_declaration_tensor(
+                "mla.dcp_lse",
                 (self.dcp_slice_rows, self.dcp_total_heads),
-                dtype=torch.float32,
-                device=device,
+                torch.float32,
+                device,
+                max_shape=(DCP_SLICE_ROWS, self.dcp_total_heads),
+            )
+            q_send_buf = (
+                None
+                if self.heads == max_h
+                else dcp.shared_declaration_tensor(
+                    "mla.dcp_q_send",
+                    (self.dcp_slice_rows, max_h, ABSORBED_HEAD_DIM),
+                    torch.bfloat16,
+                    device,
+                    max_shape=(DCP_SLICE_ROWS, max_h, ABSORBED_HEAD_DIM),
+                )
+            )
+            q_rec_buf = dcp.shared_declaration_tensor(
+                "mla.dcp_q_rec",
+                (3, self.dcp_slice_rows, max_h, ABSORBED_HEAD_DIM),
+                torch.bfloat16,
+                device,
+                max_shape=(3, DCP_SLICE_ROWS, max_h, ABSORBED_HEAD_DIM),
+            )
+            lse_send_buf = dcp.shared_declaration_tensor(
+                "mla.dcp_lse_send",
+                (self.dcp_slice_rows, lse_w),
+                torch.bfloat16,
+                device,
+                max_shape=(DCP_SLICE_ROWS, lse_w),
+            )
+            lse_rec_buf = dcp.shared_declaration_tensor(
+                "mla.dcp_lse_rec",
+                (3, self.dcp_slice_rows, lse_w),
+                torch.bfloat16,
+                device,
+                max_shape=(3, DCP_SLICE_ROWS, lse_w),
             )
             self.dcp_q_gather = PreparedVariableHeadGather(
                 scratch.absorbed_query[: self.dcp_slice_rows],
@@ -732,6 +773,7 @@ class PreparedGlm54MLA:
                 session=session,
                 coordinator=dcp.coordinator,
                 name=f"{name}.dcp_q",
+                staging=(q_send_buf, q_rec_buf),
             )
             self.dcp_lse_combine = PreparedVariableLseReduceScatter(
                 self._dcp_partial_buf,
@@ -743,6 +785,7 @@ class PreparedGlm54MLA:
                 session=session,
                 coordinator=dcp.coordinator,
                 name=f"{name}.dcp_lse",
+                staging=(lse_send_buf, lse_rec_buf),
             )
 
         self.attention, self.swa_slot_builder = self._init_attention(

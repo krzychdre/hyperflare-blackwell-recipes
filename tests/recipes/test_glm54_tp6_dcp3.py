@@ -355,20 +355,19 @@ def test_dcp3_subgroup_head_widths_and_parameter_validation():
         replace(params_d3, multi_host=True).validate(ctx6)
 
     # PreparationConfig accepts aligned 1_048_512 and rejects unaligned 1_048_576 for DCP=3.
+    params_d3_8k = replace(params_d3, prefill_chunk=8192)
     cfg = PreparationConfig(
-        parameters=params_d3,
+        parameters=params_d3_8k,
         devices=(0, 1, 2, 3, 4, 5),
         context=1_048_512,
-        prefill_chunk_size=8192,
     )
     assert cfg.page_tokens == 192
     assert cfg.preparation_pages >= (8192 + 191) // 192 + 2 * cfg.request_capacity
     with pytest.raises(ValueError, match="192-aligned"):
         PreparationConfig(
-            parameters=params_d3,
+            parameters=params_d3_8k,
             devices=(0, 1, 2, 3, 4, 5),
             context=1_048_576,
-            prefill_chunk_size=8192,
         )
 
 

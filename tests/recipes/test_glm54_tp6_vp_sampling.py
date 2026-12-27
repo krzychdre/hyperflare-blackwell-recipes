@@ -162,10 +162,10 @@ def test_glm54_vp_sampling_parameter_validation_and_planning():
 
     # PreparationConfig enforces matching invariants.
     with pytest.raises(ValueError, match="positive learned draft depth"):
-        PreparationConfig(parameters=params_no_spec, devices=(0, 1, 2, 3, 4, 5), context=4096, prefill_chunk_size=64)
+        PreparationConfig(parameters=params_no_spec, devices=(0, 1, 2, 3, 4, 5), context=4096)
     with pytest.raises(ValueError, match="world_size > 1"):
-        PreparationConfig(parameters=params_ok, devices=(0,), context=4096, prefill_chunk_size=64)
-    cfg = PreparationConfig(parameters=params_ok, devices=(0, 1, 2, 3, 4, 5), context=4096, prefill_chunk_size=64)
+        PreparationConfig(parameters=params_ok, devices=(0,), context=4096)
+    cfg = PreparationConfig(parameters=params_ok, devices=(0, 1, 2, 3, 4, 5), context=4096)
     assert cfg.vocabulary_parallel_sampling is True
 
 

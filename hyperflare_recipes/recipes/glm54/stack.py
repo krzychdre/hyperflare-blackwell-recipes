@@ -215,6 +215,133 @@ def _build_chunk_swa_slots_kernel(
     tl.store(out_lengths_ptr + t, count)
 
 
+@triton.jit(
+    do_not_specialize=("total_tokens", "window_size", "ring_row_stride_u64", "chunk_layer_stride_u64")
+)
+def _stage_swa_prior_batched_kernel(
+    ring_base_u64_ptr,
+    ring_layer_offsets_u64_ptr,
+    chunk_swa_slab_u64_ptr,
+    positions_ptr,
+    query_start_loc_ptr,
+    state_slots_ptr,
+    memory_capacity_ptr,
+    total_tokens,
+    window_size,
+    ring_row_stride_u64,
+    chunk_layer_stride_u64,
+    RECORD_U64: tl.constexpr,
+    BLOCK_U64: tl.constexpr,
+):
+    """Batched 3D prior staging: copy pre-chunk SWA ring records for all loop layers in one launch."""
+    layer = tl.program_id(0).to(tl.int64)
+    req = tl.program_id(1).to(tl.int64)
+    j = tl.program_id(2).to(tl.int64)
+    q_start = tl.load(query_start_loc_ptr + req).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + req + 1).to(tl.int64)
+    seq_len = q_end - q_start
+    state_slot = tl.load(state_slots_ptr + req).to(tl.int64)
+    state_limit = tl.load(memory_capacity_ptr).to(tl.int64)
+    if (
+        (seq_len <= 0)
+        | (q_start < 0)
+        | (q_start >= total_tokens)
+        | (state_slot <= 0)
+        | (state_slot >= state_limit)
+    ):
+        return
+
+    start_pos = tl.load(positions_ptr + q_start).to(tl.int64)
+    prior_count = tl.minimum(start_pos, window_size)
+    if (start_pos <= 0) | (j >= prior_count):
+        return
+
+    prior_start_pos = tl.maximum(start_pos - window_size, 0)
+    p = prior_start_pos + j
+    layer_off_u64 = tl.load(ring_layer_offsets_u64_ptr + layer).to(tl.int64)
+    src_base = layer_off_u64 + state_slot * ring_row_stride_u64 + (p % window_size) * RECORD_U64
+    dst_slot = req * window_size + j
+    dst_base = layer * chunk_layer_stride_u64 + dst_slot * RECORD_U64
+    offs = tl.arange(0, BLOCK_U64)
+    mask = offs < RECORD_U64
+    vals = tl.load(
+        ring_base_u64_ptr + src_base + offs,
+        mask=mask,
+        other=0,
+        eviction_policy="evict_first",
+    )
+    tl.store(chunk_swa_slab_u64_ptr + dst_base + offs, vals, mask=mask)
+
+
+@torch.library.custom_op("flare::glm54_stage_swa_prior_batched", mutates_args=("chunk_swa_slab",))
+def _stage_swa_prior_batched_op(
+    ring_caches: Sequence[torch.Tensor],
+    chunk_swa_slab: torch.Tensor,
+    ring_layer_offsets_u64: torch.Tensor,
+    expected_offsets_u64: Sequence[int],
+    positions: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    state_slots: torch.Tensor,
+    memory_capacity: torch.Tensor,
+    window_size: int,
+) -> None:
+    if (
+        chunk_swa_slab.ndim != 4
+        or chunk_swa_slab.dtype != torch.uint8
+        or not chunk_swa_slab.is_contiguous()
+        or chunk_swa_slab.storage_offset() % 8
+        or chunk_swa_slab.shape[3] != LATENT_RECORD_BYTES
+    ):
+        raise ValueError("chunk_swa_slab must be contiguous uint8 [layers, blocks, page_size, record_bytes]")
+    num_layers = int(chunk_swa_slab.shape[0])
+    total_tokens = int(positions.shape[0])
+    num_seqs = int(state_slots.shape[0])
+    if len(ring_caches) != num_layers:
+        raise ValueError("batched SWA prior staging requires one ring per slab layer")
+    actual_offsets = _compute_shared_ring_layer_offsets_u64(ring_caches) if num_layers else ()
+    if num_layers and (actual_offsets is None or ring_caches[0].device != chunk_swa_slab.device):
+        raise ValueError("batched SWA rings must share aligned uint8 storage and strides on slab device")
+    if tuple(expected_offsets_u64) != actual_offsets:
+        raise ValueError("batched SWA ring offsets must match bound ring layout")
+    if num_layers == 0 or num_seqs <= 0 or total_tokens == 0 or window_size <= 0:
+        return
+    slab_u64 = chunk_swa_slab.view(torch.int64)
+    ring_base_u64 = ring_caches[0].view(torch.int64)
+    chunk_layer_stride_u64 = int(slab_u64.stride(0))
+    with torch.cuda.device(chunk_swa_slab.device):
+        _stage_swa_prior_batched_kernel[(num_layers, num_seqs, window_size)](
+            ring_base_u64,
+            ring_layer_offsets_u64,
+            slab_u64,
+            positions,
+            query_start_loc,
+            state_slots,
+            memory_capacity,
+            total_tokens,
+            window_size,
+            int(ring_base_u64.stride(0)),
+            chunk_layer_stride_u64,
+            RECORD_U64=_RECORD_U64,
+            BLOCK_U64=_BLOCK_U64,
+            **_SWA_STAGE_LAUNCH_OPTIONS,
+        )
+
+
+@_stage_swa_prior_batched_op.register_fake
+def _stage_swa_prior_batched_fake(
+    ring_caches: Sequence[torch.Tensor],
+    chunk_swa_slab: torch.Tensor,
+    ring_layer_offsets_u64: torch.Tensor,
+    expected_offsets_u64: Sequence[int],
+    positions: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    state_slots: torch.Tensor,
+    memory_capacity: torch.Tensor,
+    window_size: int,
+) -> None:
+    pass
+
+
 @triton.jit(do_not_specialize=("total_tokens", "window_size", "ring_row_stride_u64"))
 def _stage_swa_prior_kernel(
     ring_cache_u64_ptr,
@@ -881,6 +1008,34 @@ def _warmup_ring_swa_staging(
                 BLOCK_U64=_BLOCK_U64,
                 **_SWA_STAGE_LAUNCH_OPTIONS,
             )
+            import os
+            from pathlib import Path
+            from filelock import FileLock
+
+            cache_root = Path(os.environ.get("TRITON_CACHE_DIR") or (Path.home() / ".triton" / "cache"))
+            cache_root.mkdir(parents=True, exist_ok=True)
+            slab_u64 = torch.zeros((1, 1, window_size, _RECORD_U64), dtype=torch.int64, device=device)
+            with FileLock(str(cache_root / ".glm54_swa_stage_batched_warmup.lock")):
+                warmup_triton(
+                    _stage_swa_prior_batched_kernel,
+                    (
+                        ring_u64,
+                        offsets_u64,
+                        slab_u64,
+                        positions,
+                        query_start_loc,
+                        state_slots,
+                        memory_capacity,
+                        1,
+                        window_size,
+                        ring_row_stride_u64,
+                        int(slab_u64.stride(0)),
+                    ),
+                    (1, 1, 1),
+                    RECORD_U64=_RECORD_U64,
+                    BLOCK_U64=_BLOCK_U64,
+                    **_SWA_STAGE_LAUNCH_OPTIONS,
+                )
 
 
 @dataclass(frozen=True)
@@ -1565,12 +1720,6 @@ class PreparedGlm54Stack:
             self.loop_swa_window,
         )
 
-        # One transient chunk-SWA buffer reused serially across all loop layers in cycle 1.
-        chunk_swa_cache = torch.empty(
-            (self._chunk_swa_blocks, self._extra_page_size, LATENT_RECORD_BYTES),
-            dtype=torch.uint8,
-            device=hidden.device,
-        )
         chunk_base = self.sequences * self.loop_swa_window
         recorded_slab = None
         if self.record_swa:
@@ -1582,10 +1731,67 @@ class PreparedGlm54Stack:
                 (self.loop_count, self.tokens, LATENT_RECORD_BYTES), dtype=torch.uint8, device=hidden.device
             )
 
+        ring_caches = self._loop_ring_caches()
+        bound_caches = self._spec_ring_bound_caches
+        use_batched_stage = (
+            self.record_swa
+            and recorded_slab is not None
+            and self._spec_ring_layer_offsets_u64 is not None
+            and (
+                (
+                    bound_caches is not None
+                    and len(ring_caches) == len(bound_caches)
+                    and all(ring is bound for ring, bound in zip(ring_caches, bound_caches))
+                )
+                if torch.compiler.is_compiling()
+                else _compute_shared_ring_layer_offsets_u64(ring_caches) == self._spec_ring_offsets_host
+            )
+        )
+        if use_batched_stage:
+            assert self._spec_ring_layer_offsets_u64 is not None and self._spec_ring_offsets_host is not None
+            assert recorded_slab is not None
+            chunk_swa_slab = torch.empty(
+                (self.loop_count, self._chunk_swa_blocks, self._extra_page_size, LATENT_RECORD_BYTES),
+                dtype=torch.uint8,
+                device=hidden.device,
+            )
+            _stage_swa_prior_batched_op(
+                ring_caches,
+                chunk_swa_slab,
+                self._spec_ring_layer_offsets_u64,
+                self._spec_ring_offsets_host,
+                indexed.positions,
+                indexed.query_start_loc,
+                indexed.state_slots,
+                self.memory_capacity,
+                self.loop_swa_window,
+            )
+            for offset, cycle1_layer in enumerate(self.cycle1_layers):
+                prev_topk, prev_len = first_cycle_topk[offset]
+                hidden, _, _ = cycle1_layer(
+                    hidden,
+                    indexed,
+                    prev_topk_indices=prev_topk,
+                    prev_selected_lengths=prev_len,
+                    swa_selected_indices=chunk_swa_indices,
+                    swa_selected_lengths=chunk_swa_lengths,
+                    extra_cache=chunk_swa_slab[offset],
+                    extra_slots=chunk_swa_slots,
+                    num_valid_tokens=num_valid_tokens,
+                    token_scale=token_scale,
+                )
+            flat_slab = chunk_swa_slab.view(self.loop_count, -1, LATENT_RECORD_BYTES)
+            recorded_slab.copy_(flat_slab[:, chunk_base : chunk_base + self.tokens, :])
+            return hidden, recorded_slab
+
+        # Serial fallback (prefill, W=1, or non-contiguous ring storages).
+        chunk_swa_cache = torch.empty(
+            (self._chunk_swa_blocks, self._extra_page_size, LATENT_RECORD_BYTES),
+            dtype=torch.uint8,
+            device=hidden.device,
+        )
         for offset, cycle1_layer in enumerate(self.cycle1_layers):
-            loop_state = self.state.layers[self.loop_start + offset].loop
-            assert loop_state is not None
-            ring_cache = loop_state.cache
+            ring_cache = ring_caches[offset]
             _stage_swa_prior_op(
                 ring_cache,
                 chunk_swa_cache,

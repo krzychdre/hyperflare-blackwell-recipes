@@ -1012,6 +1012,15 @@ def prepare_rank(
                 forward_namespace["dcp_topk_max_rows"] = DCP_TOPK_MAX_ROWS
                 forward_namespace["dcp_round3_recon"] = True
                 forward_namespace["tp6_fused_reduce_max_rows"] = TP6_FUSED_REDUCE_MAX_ROWS
+            for _flag in (
+                "B12X_W4A16_A4_PREFILL_FUSED_SUM",
+                "B12X_W4A16_SMALL_M_SPLITK",
+                "B12X_W4A16_SMALL_M_OCCUPANCY",
+            ):
+                _val = os.environ.get(_flag)
+                if _val is not None:
+                    tuning_payload[_flag.lower()] = _val
+                    forward_namespace[_flag.lower()] = _val
             tuning_identity = hashlib.sha256(
                 json.dumps(tuning_payload, sort_keys=True).encode()
             ).hexdigest()

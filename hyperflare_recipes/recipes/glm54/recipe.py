@@ -755,8 +755,13 @@ RECIPE = Recipe(
     verification_rows=0,
     max_images=4,
     image_bytes=32 << 20,
-    # b12x retains activation scales for A4 prefill launches in W4A16 expert paths when set.
-    b12x_environment=MappingProxyType({"B12X_W4A16_A4_PREFILL": "1"}),
+    # b12x W4A16 prefill & small-M decode flags verified in Round 4 Phase 0B.
+    b12x_environment=MappingProxyType({
+        "B12X_W4A16_A4_PREFILL": "1",
+        "B12X_W4A16_A4_PREFILL_FUSED_SUM": "1",
+        "B12X_W4A16_SMALL_M_SPLITK": "1",
+        "B12X_W4A16_SMALL_M_OCCUPANCY": "2",
+    }),
     ranks=MappingProxyType({
         4: _costs(speculating=True),
         6: _costs(speculating=True),

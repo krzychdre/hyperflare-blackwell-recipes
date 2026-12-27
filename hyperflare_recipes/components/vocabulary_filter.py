@@ -178,10 +178,143 @@ def _mask(Scores, Indices, Search, Partials, Params, Slots, HAS_INDICES: tl.cons
         tl.store(base + 5 * BLOCKS, tl.sum(weights * weights, 0))
 
 
+_WARMED_SPECS: set[tuple[object, ...]] = set()
+
+
 def _launch(kernel, grid, *args, **options):
     if torch.compiler.is_compiling() or get_proxy_mode() is not None:
         kernel = torch.library.wrap_triton(kernel)
     kernel[grid](*args, **options, enable_fp_fusion=False)
+
+
+def warmup_filter_scores(
+    scores,
+    indices,
+    partials,
+    records,
+    slots,
+    params,
+    top_k,
+    *,
+    width,
+    vocabulary,
+    world,
+    block: int = 256,
+) -> None:
+    """Pre-compile radix-filter Triton kernels under a cache lock before multi-rank warmup.
+
+    Pre-warming during ``PreparedVocabularySoftmax.prepare()`` keeps cold Triton
+    compilations out of collective-interleaved compiled-forward warmup and serializes
+    shared ``TRITON_CACHE_DIR`` writes across sibling tensor-parallel ranks.
+    """
+    if not scores.is_cuda:
+        return
+    import os
+    from pathlib import Path
+
+    rows, partial_words, blocks = partials.shape
+    local = scores.shape[-1]
+    if partial_words not in (5, 6):
+        raise ValueError(f"partials must have 5 or 6 words, got {partial_words}")
+    if type(block) is not int or block <= 0 or (block & (block - 1)) != 0 or blocks != triton.cdiv(local, block):
+        raise ValueError(f"filter_scores block={block} does not match partials tiles={blocks} for local={local}")
+    chunks = min(triton.cdiv(local, _TALLY_BLOCK), 64)
+    ranks = triton.next_power_of_2(world)
+    capacity = int(params.shape[0])
+    has_indices = indices is not None
+    spec_key = (
+        str(scores.device),
+        rows,
+        local,
+        int(width),
+        int(vocabulary),
+        int(world),
+        partial_words,
+        int(block),
+        has_indices,
+        capacity,
+        scores.dtype,
+        partials.dtype,
+        records.dtype,
+        slots.dtype,
+        params.dtype,
+        top_k.dtype,
+    )
+    if spec_key in _WARMED_SPECS:
+        return
+
+    from filelock import FileLock
+    from ignition.preparation.triton import warmup_triton
+
+    indices_arg = indices if has_indices else slots
+    device = scores.device
+    search = torch.empty((rows, 10), dtype=torch.float64, device=device)
+    gates = torch.empty((3, 4), dtype=torch.int32, device=device)
+    partial = torch.empty((rows, 16, chunks), dtype=torch.float64, device=device)
+    packet = torch.empty((rows, 16), dtype=torch.float64, device=device)
+    radix_gathered = torch.empty_like(records)
+
+    cache_root = Path(os.environ.get("TRITON_CACHE_DIR") or (Path.home() / ".triton" / "cache"))
+    cache_root.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_root / ".vocabulary_filter_warmup.lock"
+    with FileLock(str(lock_path)), torch.cuda.device(device):
+        warmup_triton(
+            _begin,
+            (records, slots, params, top_k, search, gates),
+            (1,),
+            WIDTH=width,
+            VOCAB=vocabulary,
+            CAPACITY=capacity,
+            WORLD=world,
+            RANK_PAD=ranks,
+            ROWS=rows,
+            PAD=triton.next_power_of_2(rows),
+            enable_fp_fusion=False,
+        )
+        for count in (True, False):
+            warmup_triton(
+                _tally,
+                (scores, indices_arg, search, partial),
+                (chunks, rows),
+                COUNT=count,
+                HAS_INDICES=has_indices,
+                LOCAL=local,
+                CHUNKS=chunks,
+                BLOCK=_TALLY_BLOCK,
+                enable_fp_fusion=False,
+            )
+            warmup_triton(
+                _advance,
+                (radix_gathered.view(torch.float64), search),
+                (rows,),
+                COUNT=count,
+                WORLD=world,
+                RANK_PAD=ranks,
+                num_warps=1,
+                enable_fp_fusion=False,
+            )
+        warmup_triton(
+            _packet,
+            (partial, packet),
+            (rows,),
+            CHUNKS=chunks,
+            PAD=triton.next_power_of_2(chunks),
+            enable_fp_fusion=False,
+        )
+        warmup_triton(
+            _mask,
+            (scores, indices_arg, search, partials, params, slots),
+            (blocks, rows),
+            HAS_INDICES=has_indices,
+            WIDTH=width,
+            CAPACITY=capacity,
+            LOCAL=local,
+            BLOCKS=blocks,
+            BLOCK=block,
+            PARTIAL_WORDS=partial_words,
+            enable_fp_fusion=False,
+        )
+    _WARMED_SPECS.add(spec_key)
 
 
 def filter_scores(scores, indices, partials, records, slots, params, top_k, gather, *, width, vocabulary, world,

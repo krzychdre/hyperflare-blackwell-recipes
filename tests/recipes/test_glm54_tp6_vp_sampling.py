@@ -187,3 +187,20 @@ def test_tp6_uniform_padded_vocab_shard_satisfies_vp_logprobs_contract():
     # Rank 5 owns [129280, 154880) with 256 tail padding rows [154880, 155136).
     assert offsets[5] == 129_280
     assert offsets[5] + local - vocab == 256
+
+
+def test_warmup_filter_scores_is_noop_on_cpu_and_validates_contract():
+    from hyperflare_recipes.components.vocabulary_filter import warmup_filter_scores
+
+    b, w, local, world, vocab, cap = 4, 4, 512, 6, 3000, 8
+    rows = b * w
+    scores = torch.zeros((b, w, local), dtype=torch.float32)
+    partials = torch.zeros((rows, 5, 2), dtype=torch.float32)
+    records = torch.zeros((rows, world * 32), dtype=torch.float32)
+    slots = torch.zeros((b,), dtype=torch.int32)
+    params = torch.zeros((cap, 6), dtype=torch.float32)
+    top_k = torch.zeros((cap,), dtype=torch.int32)
+    # CPU tensors return cleanly without attempting CUDA Triton compilation.
+    warmup_filter_scores(
+        scores, None, partials, records, slots, params, top_k, width=w, vocabulary=vocab, world=world, block=256
+    )

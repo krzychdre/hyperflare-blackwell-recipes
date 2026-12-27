@@ -28,7 +28,7 @@ from ignition.preparation.triton import launch_triton, prepare_triton
 from .collectives import PreparedAllGather, PreparedRowMajorSmP2PAllGather, _sm_p2p_all_gather
 from .markov_sampling import RowScaledFP8MarkovWeight
 from .speculation import SpeculativeAcceptance, TARGET_RNG_DOMAIN
-from .vocabulary_filter import filter_scores
+from .vocabulary_filter import filter_scores, warmup_filter_scores
 
 SUMMARY_WORDS = 32
 NORM_STATS_WORDS = 4
@@ -4986,6 +4986,21 @@ class PreparedVocabularySoftmax:
                 HAS_LIVENESS=True, num_warps=1, enable_fp_fusion=False,
             )
             self._gate_prep_op = prepare_triton(_prepare_proposal_step_gates, ga, (1, 1, 1), **go)
+
+        if self.apply_filters and not self.is_proposal and self.logits.is_cuda:
+            warmup_filter_scores(
+                self.probabilities,
+                self.sample_indices if self.has_indices else None,
+                self.scratch["partials"],
+                self.scratch["gathered"],
+                self.slots,
+                self.state.parameters,
+                self.state.top_k,
+                width=self.width,
+                vocabulary=self.vocab,
+                world=self.world,
+                block=self.block,
+            )
 
         self._prepared = True
 

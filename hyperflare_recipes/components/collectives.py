@@ -2889,6 +2889,101 @@ class PreparedAllGather:
         return output
 
 
+class PreparedRowMajorSmP2PAllGather:
+    """Gather contiguous 2D ``[rows, cols]`` shards into row-major ``[rows, world * cols]`` over SM-P2P.
+
+    ``PCIeSmP2PAllGather`` produces rank-major ``[world, rows, cols]`` output and does not
+    implement gated collectives. This adapter wraps ``PreparedAllGather`` over a rank-major
+    staging view and transposes into row-major ``[rows, world * cols]`` so vocabulary-parallel
+    sampling and logprob summary exchanges run unchanged on world sizes without ``DcpAllToAll``
+    (such as single-host TP6).
+    """
+
+    def __init__(
+        self,
+        source,
+        output,
+        *,
+        runtime,
+        session,
+        coordinator,
+        name,
+        dependencies=(),
+        has_gate: bool = False,
+    ):
+        del has_gate
+        if not _sm_p2p_all_gather(runtime):
+            raise ValueError("PreparedRowMajorSmP2PAllGather requires a PCIeSmP2PAllGather runtime")
+        if (
+            source.ndim != 2
+            or output.ndim != 2
+            or source.dtype not in (torch.bfloat16, torch.float32, torch.float8_e4m3fn, torch.int32)
+            or output.dtype != source.dtype
+            or output.device != source.device
+            or not source.is_contiguous()
+            or not output.is_contiguous()
+            or tuple(output.shape) != (source.shape[0], source.shape[1] * runtime.world_size)
+        ):
+            raise ValueError(
+                "row-major SM-P2P all-gather requires contiguous 2D source [rows, cols] "
+                "and matching output [rows, world * cols]"
+            )
+        self.runtime = runtime
+        self.output = output
+        self.single = False
+        self.gated = False
+        self.roce = False
+        self.dma = False
+        self.sm_p2p = True
+        self._rows = int(source.shape[0])
+        self._cols = int(source.shape[1])
+        self._world = int(runtime.world_size)
+        rank_major = torch.empty(
+            (self._world, self._rows, self._cols),
+            dtype=source.dtype,
+            device=source.device,
+        )
+        self._gather = PreparedAllGather(
+            source,
+            rank_major,
+            runtime=runtime,
+            session=session,
+            coordinator=coordinator,
+            name=name,
+            dependencies=dependencies,
+            has_gate=False,
+        )
+        self.plan = self._gather.plan
+
+    def functional(self, *, session):
+        """Allocate gathered outputs inside the traced forward."""
+        if self.output is not None:
+            self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
+            self.output = None
+        self._gather.functional(session=session)
+        return self
+
+    def __call__(self, source, output=None, *, dependencies=(), gate=None):
+        del gate
+        gathered_rm = self._gather(source, dependencies=dependencies)
+        row_major = gathered_rm.transpose(0, 1).reshape(self._rows, self._world * self._cols)
+        dst = self.output if output is None else output
+        if dst is None:
+            return row_major.contiguous()
+        dst.copy_(row_major)
+        return dst
+
+    def run_eager(self, source, output=None):
+        """Gather on the current stream from inside another eager operation."""
+        gathered_rm = self._gather.run_eager(source)
+        row_major = gathered_rm.transpose(0, 1).reshape(self._rows, self._world * self._cols)
+        dst = self.output if output is None else output
+        if dst is None:
+            return row_major.contiguous()
+        dst.copy_(row_major)
+        return dst
+
+
 @torch.library.custom_op("flare::all_gather_varlen", mutates_args=("output",))
 def _all_gather_varlen(source: torch.Tensor, counts: torch.Tensor, output: torch.Tensor, handle: int) -> None:
     owner = _OWNERS[handle]

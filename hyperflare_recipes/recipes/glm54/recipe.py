@@ -360,6 +360,19 @@ class Glm54Parameters(RecipeParameters):
         help="store cycle-1 SWA=128 loop-layer caches in paged KV pools instead of fixed per-request rings",
         status_label=lambda v: "paged cycle-1 SWA" if v else None,
     )
+    vocabulary_parallel_sampling: bool = param(
+        False,
+        flag="--vocabulary-parallel-sampling",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        manifest_key="speculation.vocabulary_parallel_sampling",
+        requires_speculation=True,
+        default_label="full-vocabulary sampling",
+        help="prepare vocabulary-sharded MTP proposals and block rejection sampling",
+        status_label=lambda v: "vocabulary-parallel block sampling" if v else None,
+        in_dict=False,
+    )
 
     def __post_init__(self):
         if type(self.compress_expert_scales) is not bool:
@@ -372,6 +385,8 @@ class Glm54Parameters(RecipeParameters):
             raise TypeError("host_embedding must be a boolean")
         if type(self.paged_swa) is not bool:
             raise TypeError("paged_swa must be a boolean")
+        if type(self.vocabulary_parallel_sampling) is not bool:
+            raise TypeError("vocabulary_parallel_sampling must be a boolean")
 
     def without_speculation(self) -> Glm54Parameters:
         return replace(
@@ -379,6 +394,7 @@ class Glm54Parameters(RecipeParameters):
             draft_quantization=self.draft_quantization.reset_speculation_fields(),
             draft_expert_quantization=None,
             draft_projection_quantization=None,
+            vocabulary_parallel_sampling=False,
         )
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
@@ -395,6 +411,8 @@ class Glm54Parameters(RecipeParameters):
                 raise UsageError("draft expert quantization requires positive learned draft depth")
             if "--draft-projection-quantization" in context.explicit_flags:
                 raise UsageError("draft projection quantization requires positive learned draft depth")
+            if self.vocabulary_parallel_sampling:
+                raise UsageError("vocabulary-parallel sampling requires positive learned draft depth")
         if (
             "--compress-expert-scales" in context.explicit_flags
             and self.compress_expert_scales
@@ -402,6 +420,8 @@ class Glm54Parameters(RecipeParameters):
         ):
             raise UsageError("--compress-expert-scales requires SM120/SM121 GPUs")
         resolved_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
+        if self.vocabulary_parallel_sampling and resolved_world == 1:
+            raise UsageError("vocabulary-parallel sampling requires world_size > 1")
         if (
             self.prompt_logprobs is not None
             and self.prompt_logprobs.enabled
@@ -538,6 +558,7 @@ class Glm54Parameters(RecipeParameters):
                 not in (
                     "speculation.draft_expert_quantization",
                     "speculation.draft_projection_quantization",
+                    "speculation.vocabulary_parallel_sampling",
                 )
             ]
         return entries
@@ -553,6 +574,8 @@ class Glm54Parameters(RecipeParameters):
                     continue
                 if arg in ("--draft-expert-quantization", "--draft-projection-quantization"):
                     skip_next = True
+                    continue
+                if arg in ("--vocabulary-parallel-sampling", "--no-vocabulary-parallel-sampling"):
                     continue
                 filtered.append(arg)
             return filtered
@@ -570,6 +593,8 @@ class Glm54Parameters(RecipeParameters):
                 spec_updates["draft_expert_quantization"] = self.draft_expert_quantization
             if self.draft_projection_quantization is not None:
                 spec_updates["draft_projection_quantization"] = self.draft_projection_quantization
+            if self.vocabulary_parallel_sampling:
+                spec_updates["vocabulary_parallel_sampling"] = True
             if spec_updates:
                 result["speculation"] = {**result["speculation"], **spec_updates}
         return result

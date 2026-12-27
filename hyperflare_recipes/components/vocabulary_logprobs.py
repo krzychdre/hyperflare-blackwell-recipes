@@ -469,7 +469,10 @@ class PreparedVocabularyParallelLogprobs:
         self.overlap_enabled = (
             bool(overlap_logprobs)
             and not self.single
-            and not (runtime is not None and collectives._roce(runtime))
+            and not (
+                runtime is not None
+                and (collectives._roce(runtime) or collectives._sm_p2p_all_gather(runtime))
+            )
         )
         self.offset = persistent_copy(torch.tensor([offset], dtype=torch.int32, device=logits.device))
         if self.external_normalization:
@@ -489,7 +492,12 @@ class PreparedVocabularyParallelLogprobs:
             self.gate = torch.ones((1,), dtype=torch.int32, device=logits.device)
             self.summary_bits = self.summary.view(torch.bfloat16)
             self.gathered_bits = self.gathered.view(torch.bfloat16)
-            self.exchange = PreparedAllGather(self.summary_bits, self.gathered_bits,
+            exchange_cls = (
+                collectives.PreparedRowMajorSmP2PAllGather
+                if collectives._sm_p2p_all_gather(runtime)
+                else PreparedAllGather
+            )
+            self.exchange = exchange_cls(self.summary_bits, self.gathered_bits,
                 runtime=runtime, session=session, coordinator=coordinator, name=name + ".exchange",
                 has_gate=True)
         self.logits = logits

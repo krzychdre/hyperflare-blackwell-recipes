@@ -218,6 +218,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.paged_swa
 
     @property
+    def vocabulary_parallel_sampling(self) -> bool:
+        return self.parameters.vocabulary_parallel_sampling
+
+    @property
     def tiered_moe_offload(self):
         return self.parameters.tiered_moe_offload
 
@@ -295,6 +299,11 @@ class PreparationConfig(BasePreparationConfig):
         spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
         if self.prompt_logprobs and len(self.devices) == 6 and not spans_hosts:
             raise ValueError("--prompt-logprobs is not supported on single-host GLM-5.4 TP6")
+        if self.vocabulary_parallel_sampling:
+            if not self.mtp or self.parameters.speculation.draft_tokens < 1:
+                raise ValueError("vocabulary-parallel sampling requires positive learned draft depth")
+            if len(self.devices) < 2:
+                raise ValueError("vocabulary-parallel sampling requires world_size > 1")
 
         for name in ("context", "prefill_chunk_size", "max_active", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
@@ -609,6 +618,7 @@ def prepare_rank(
     page_tokens = config.page_tokens
     virtual_pages = None
     collective = prefill_collective = vocabulary_collective = None
+    sampling_collective = logprob_collective = None
     scoring = None
 
     def rank_resources():
@@ -619,6 +629,8 @@ def prepare_rank(
             host_embedding if hasattr(host_embedding, "close") else None,
             virtual_pages,
             prefill_collective,
+            sampling_collective,
+            logprob_collective,
             vocabulary_collective,
             collective,
         )
@@ -702,8 +714,12 @@ def prepare_rank(
                 else config.request_capacity
             )
             decode_rows = max(config.request_capacity, sample_rows)
+            use_vp_sampling = bool(config.vocabulary_parallel_sampling and shard.world_size > 1)
+            vocab_gather_rows = (
+                config.request_capacity if (use_vp_sampling and config.mtp) else sample_rows
+            )
             if coordinator is not None and coordinator.spans_hosts:
-                gather_bytes = sample_rows * local_vocab * 2
+                gather_bytes = vocab_gather_rows * local_vocab * 2
                 collective = prefill_collective = vocabulary_collective = create_roce_runtime(
                     group,
                     device,
@@ -715,6 +731,8 @@ def prepare_rank(
                     ring_open=config.roce_chain,
                     core_storage=core_storage,
                 )
+                if use_vp_sampling:
+                    sampling_collective = logprob_collective = collective
             elif group is not None:
                 prefill_collective = (
                     create_prefill_dma_all_reduce_runtime(
@@ -750,22 +768,57 @@ def prepare_rank(
                     create_sm_all_gather_runtime(
                         group,
                         device,
-                        max_bytes=sample_rows * local_vocab * shard.world_size * 2,
+                        max_bytes=vocab_gather_rows * local_vocab * shard.world_size * 2,
                         ipc=ipc,
                     )
                     if shard.world_size == 6
                     else create_all_gather_runtime(
                         group,
                         device,
-                        max_rows=sample_rows,
+                        max_rows=vocab_gather_rows,
                         columns=local_vocab * shard.world_size,
                         ipc=ipc,
                     )
                 )
+                if use_vp_sampling:
+                    if shard.world_size == 6:
+                        sampling_collective = create_sm_all_gather_runtime(
+                            group,
+                            device,
+                            max_bytes=sample_rows * shard.world_size * 32 * 4,
+                            ipc=ipc,
+                        )
+                        logprob_collective = create_sm_all_gather_runtime(
+                            group,
+                            device,
+                            max_bytes=sample_rows * shard.world_size * 256 * 4,
+                            ipc=ipc,
+                        )
+                    else:
+                        sampling_collective = create_all_gather_runtime(
+                            group,
+                            device,
+                            max_rows=sample_rows,
+                            columns=64 * shard.world_size,
+                            ipc=ipc,
+                        )
+                        logprob_collective = create_all_gather_runtime(
+                            group,
+                            device,
+                            max_rows=sample_rows,
+                            columns=512 * shard.world_size,
+                            ipc=ipc,
+                        )
             # PCIeSmP2PAllGather records into CUDA graphs only inside its capture() context.
             capture_collectives = (
-                _CaptureCollectives(collective, prefill_collective, vocabulary_collective)
-                if shard.world_size == 6
+                _CaptureCollectives(
+                    collective,
+                    prefill_collective,
+                    vocabulary_collective,
+                    sampling_collective,
+                    logprob_collective,
+                )
+                if shard.world_size == 6 or use_vp_sampling
                 else collective
             )
 
@@ -795,6 +848,9 @@ def prepare_rank(
                 forward_namespace["host_embedding"] = True
             if config.paged_swa:
                 forward_namespace["paged_swa"] = True
+            if use_vp_sampling:
+                tuning_payload["vocabulary_parallel_sampling"] = True
+                forward_namespace["vocabulary_parallel_sampling"] = True
             tuning_identity = hashlib.sha256(
                 json.dumps(tuning_payload, sort_keys=True).encode()
             ).hexdigest()
@@ -906,6 +962,8 @@ def prepare_rank(
                     max_cache_pages=max_cache_pages,
                     prefill_tokens=config.prefill_chunk_size,
                     decode_tokens=decode_rows,
+                    sampling_runtime=sampling_collective,
+                    logprob_runtime=logprob_collective,
                     sampling_defaults=RECIPE.sampling_defaults,
                 )
                 buffers["draft_page_tables"] = speculation.draft_tables
@@ -1407,6 +1465,7 @@ def prepare_rank(
             "host_embedding": config.host_embedding,
             "online_mxfp8": config.online_mxfp8,
             "compress_expert_scales": config.compress_expert_scales,
+            "vocabulary_parallel_sampling": use_vp_sampling,
         }
         if scoring is not None:
             memory_report.update(scoring.memory_report())
@@ -1488,6 +1547,8 @@ def prepare_rank(
             collective,
             prefill_collective,
             vocabulary_collective,
+            sampling_collective,
+            logprob_collective,
             coordinator,
             speculation,
             vision_state,

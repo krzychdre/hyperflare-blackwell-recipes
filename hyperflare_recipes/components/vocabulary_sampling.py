@@ -25,7 +25,7 @@ from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.scratch import bind_scratch
 from ignition.preparation.triton import launch_triton, prepare_triton
 
-from .collectives import PreparedAllGather
+from .collectives import PreparedAllGather, PreparedRowMajorSmP2PAllGather, _sm_p2p_all_gather
 from .markov_sampling import RowScaledFP8MarkovWeight
 from .speculation import SpeculativeAcceptance, TARGET_RNG_DOMAIN
 from .vocabulary_filter import filter_scores
@@ -4183,6 +4183,16 @@ def _make_exchange(source, gathered, *, runtime, session, coordinator, name, has
     """Build a summary all-gather callable (or None when world_size == 1)."""
     if runtime is None:
         return None
+    if _sm_p2p_all_gather(runtime):
+        return PreparedRowMajorSmP2PAllGather(
+            source,
+            gathered,
+            runtime=runtime,
+            session=session,
+            coordinator=coordinator,
+            name=name,
+            has_gate=has_gate,
+        )
     return PreparedAllGather(
         source,
         gathered,

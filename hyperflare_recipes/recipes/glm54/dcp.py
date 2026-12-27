@@ -479,8 +479,12 @@ class Glm54DCPContext:
         return self.shards.world if self.shards.tp_world is None else self.shards.tp_world
 
     def capture_collectives(self) -> tuple[object, ...]:
-        """All DCP subgroup runtimes that must enter ``capture()`` during CUDA graph recording."""
-        return (self.topk_2048, self.topk_allgather, self.head_allgather)
+        """DCP subgroup SM-P2P runtimes that must enter ``capture()`` during CUDA graph recording.
+
+        ``PCIeDCPTopKOwnerExchange`` (``topk_2048``) requires a per-plan ``capture(plan=...)``
+        context managed internally rather than a runtime-wide capture scope.
+        """
+        return (self.topk_allgather, self.head_allgather)
 
     def close_resources(self) -> tuple[object, ...]:
         """Close subgroup collectives before destroying the underlying ProcessGroup."""

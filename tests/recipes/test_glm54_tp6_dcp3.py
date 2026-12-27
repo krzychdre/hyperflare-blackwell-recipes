@@ -27,6 +27,8 @@ from hyperflare_recipes.recipes.glm54.contract import (
 from hyperflare_recipes.recipes.glm54.dcp import (
     GROUP_TOKENS,
     DCPShards,
+    Glm54DCPContext,
+    ProcessGroupCloser,
     align_dcp_context,
     filter_global_to_local_physical,
     subgroup_head_widths,
@@ -369,6 +371,21 @@ def test_dcp3_subgroup_head_widths_and_parameter_validation():
             devices=(0, 1, 2, 3, 4, 5),
             context=1_048_576,
         )
+
+    # Glm54DCPContext excludes topk_2048 (per-plan capture) from runtime-wide capture_collectives,
+    # while still releasing topk_2048 in close_resources before ProcessGroupCloser.
+    t_owner, t_ag, t_head, pg_closer = object(), object(), object(), ProcessGroupCloser()
+    ctx_obj = Glm54DCPContext(
+        shards=DCPShards.on(0, 3, "cpu", global_rank=0, tp_world=6),
+        subgroup_index=0,
+        topk_2048=t_owner,
+        topk_allgather=t_ag,
+        head_allgather=t_head,
+        coordinator=None,
+        subgroup_closer=pg_closer,
+    )
+    assert ctx_obj.capture_collectives() == (t_ag, t_head)
+    assert ctx_obj.close_resources() == (t_owner, t_ag, t_head, pg_closer)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel and b12x checks")

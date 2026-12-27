@@ -118,7 +118,12 @@ def test_glm54_registration_aliases_and_lazy_import():
     assert RECIPE.context == 1_048_576
     assert RECIPE.page_tokens == 64
     assert RECIPE.tensor_parallel == (4, 6, 8)
-    assert RECIPE.b12x_environment == {"B12X_W4A16_A4_PREFILL": "1"}
+    assert RECIPE.b12x_environment == {
+        "B12X_W4A16_A4_PREFILL": "1",
+        "B12X_W4A16_A4_PREFILL_FUSED_SUM": "1",
+        "B12X_W4A16_SMALL_M_SPLITK": "1",
+        "B12X_W4A16_SMALL_M_OCCUPANCY": "2",
+    }
     assert RECIPE.sampling_defaults.as_dict() == {
         "temperature": 1.0,
         "top_p": 0.95,

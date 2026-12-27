@@ -35,6 +35,12 @@ from ignition.preparation.persistent import (
 from ignition.preparation.rebuild_manifest import weight_container
 
 from .model import Glm54Config, create_model_tree, is_full_indexer_layer
+from .sharding import (
+    layer_attention_head_range,
+    layer_moe_intermediate_range,
+    layer_shared_intermediate_range,
+    max_local_moe_intermediate_size,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -125,9 +131,11 @@ def allocate_expert_scale_scratch(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Allocate one shared 1-layer NVFP4 CSF scale-expansion workspace.
 
-    Produces 144 MiB per rank at TP4 (96 MiB FC1 + 48 MiB FC2) and 72 MiB per
-    rank at TP8 (48 MiB FC1 + 24 MiB FC2) for ``256`` experts at hidden 6144
-    and intermediate 2048.
+    Produces 144 MiB per rank at TP4 (96 MiB FC1 + 48 MiB FC2), 108 MiB per
+    rank at TP6 (72 MiB FC1 + 36 MiB FC2), and 72 MiB per rank at TP8
+    (48 MiB FC1 + 24 MiB FC2) for ``256`` experts at hidden 6144 and
+    intermediate 2048. TP6 layers own 384, 320, or 256 intermediate channels
+    and cut their view out of the 384-channel workspace.
     """
     import torch
 
@@ -135,8 +143,7 @@ def allocate_expert_scale_scratch(
         raise ValueError("expert_count must be a positive integer")
     if hidden_size <= 0 or hidden_size % 128 != 0:
         raise ValueError(f"NVFP4 CSF scale scratch requires 128-aligned hidden_size, got {hidden_size}")
-    first, last = shard.partition(intermediate_size, alignment=32)
-    local = last - first
+    local = max_local_moe_intermediate_size(shard.world_size, intermediate_size)
     w13_rows = (2 * local + 127) // 128 * 128
     w2_cols = (local // 16 + 3) // 4 * 4
     device = torch.device(device)
@@ -147,6 +154,23 @@ def allocate_expert_scale_scratch(
             torch.empty((expert_count, w13_rows, hidden_size // 16), dtype=torch.float8_e4m3fn, device=device),
             torch.empty((expert_count, hidden_size, w2_cols), dtype=torch.float8_e4m3fn, device=device),
         )
+
+
+def _slice_scale_scratch(scale_scratch, *, expert_count: int, hidden_size: int, local_intermediate: int):
+    """Cut one layer's contiguous scale-scratch views out of the shared workspace."""
+    if scale_scratch is None:
+        return None
+    w13_buf, w2_buf = scale_scratch
+    w13_rows = (2 * local_intermediate + 127) // 128 * 128
+    w2_cols = (local_intermediate // 16 + 3) // 4 * 4
+    return (
+        w13_buf.reshape(-1)[: expert_count * w13_rows * (hidden_size // 16)].view(
+            expert_count, w13_rows, hidden_size // 16
+        ),
+        w2_buf.reshape(-1)[: expert_count * hidden_size * w2_cols].view(
+            expert_count, hidden_size, w2_cols
+        ),
+    )
 
 
 def _normalize_draft_expert_quantization(value: str | None) -> str:
@@ -584,9 +608,10 @@ class Glm54WeightLoader(DirectWeightLoader):
     ) -> tuple[object, object | None]:
         """Load padded vocabulary-sharded ``lm_head`` and optional quantized draft head.
 
-        Uses 64-row-aligned padded partitions so TP8 (19,392 rows per rank,
-        256 zero tail rows on rank 7) aligns with MXFP8 and NVFP4 kernels
-        while TP1/TP2/TP4 remain exact with zero padding.
+        Uses 64-row-aligned padded partitions so TP6 (25,856 rows per rank,
+        256 zero tail rows on rank 5) and TP8 (19,392 rows per rank, 256 zero
+        tail rows on rank 7) align with MXFP8 and NVFP4 kernels while
+        TP1/TP2/TP4 remain exact with zero padding.
         """
         text = self.config.text_config
         rows = self.shard.padded_partition(text.vocab_size, alignment=64)
@@ -631,7 +656,7 @@ class Glm54WeightLoader(DirectWeightLoader):
             if projection_conversion is ...
             else projection_conversion
         )
-        h0, h1 = self.shard.partition(text.num_attention_heads)
+        h0, h1 = layer_attention_head_range(self.shard.rank, self.shard.world_size, layer, text.num_attention_heads)
         local_heads = h1 - h0
         q_rows = (h0 * text.qk_head_dim, h1 * text.qk_head_dim)
         v_cols = (h0 * text.v_head_dim, h1 * text.v_head_dim)
@@ -761,7 +786,7 @@ class Glm54WeightLoader(DirectWeightLoader):
             return MLPWeights(gate_up=gate_up, down=down)
 
         shared_width = text.n_shared_experts * text.moe_intermediate_size
-        extent = self.shard.partition(shared_width, alignment=32)
+        extent = layer_shared_intermediate_range(self.shard.rank, self.shard.world_size, layer, shared_width)
         shared_prefix = prefix + ".shared_experts"
         shared = MLPWeights(
             gate_up=self._load_projection_group(
@@ -838,6 +863,9 @@ class Glm54WeightLoader(DirectWeightLoader):
         local = last - first
         padded = (local + 127) // 128 * 128
         count = len(ids)
+        scale_scratch = _slice_scale_scratch(
+            scale_scratch, expert_count=count, hidden_size=hidden_size, local_intermediate=padded
+        )
 
         if not sm103:
             plan = moe.plan_weights(
@@ -987,7 +1015,14 @@ class Glm54WeightLoader(DirectWeightLoader):
         ):
             raise ValueError(f"GLM-5.4 expert IDs must be distinct integers in [0, {text.n_routed_experts})")
 
-        extent = self.shard.partition(text.moe_intermediate_size, alignment=32)
+        extent = layer_moe_intermediate_range(self.shard.rank, self.shard.world_size, layer, text.moe_intermediate_size)
+        full_scale_scratch = scale_scratch
+        scale_scratch = _slice_scale_scratch(
+            scale_scratch,
+            expert_count=len(ids),
+            hidden_size=text.hidden_size,
+            local_intermediate=extent[1] - extent[0],
+        )
         fmt, mode = self._expert_format(prefix, ids)
 
         if fmt == "bfloat16":
@@ -995,11 +1030,12 @@ class Glm54WeightLoader(DirectWeightLoader):
                 return self._load_bf16_experts(prefix, ids=ids, intermediate_range=extent)
             if not draft:
                 return self._load_bf16_experts(prefix, ids=ids, intermediate_range=extent)
+            # The online NVFP4 path pads the intermediate to 128 rows and cuts its own scale view.
             return self._load_per_expert_bf16_as_nvfp4(
                 prefix,
                 ids=ids,
                 intermediate_range=extent,
-                scale_scratch=scale_scratch,
+                scale_scratch=full_scale_scratch,
             )
 
         prefixes = tuple(f"{prefix}.{i}" for i in ids)

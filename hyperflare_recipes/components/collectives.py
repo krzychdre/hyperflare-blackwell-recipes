@@ -2630,7 +2630,8 @@ class PreparedBroadcast:
                               for tensor in tensors):
             raise ValueError("broadcast requires contiguous tensors on one device")
         offsets, size = packed_broadcast_layout((tuple(tensor.shape), tensor.dtype) for tensor in tensors)
-        columns = ((size + 15) // 16 * 8 if _roce(runtime)
+        self.sm_p2p = _sm_p2p_all_gather(runtime)
+        columns = ((size + 15) // 16 * 8 if self.sm_p2p or _roce(runtime)
                    else runtime.heads_per_rank * runtime.query_head_dim)
         rows = (size + 2 * columns - 1) // (2 * columns)
 
@@ -2639,7 +2640,9 @@ class PreparedBroadcast:
                     else buffers.zeros(shape, torch.uint8))
 
         self.send = allocate((rows, columns * 2))
-        self.received = allocate((rows, columns * 2 * runtime.world_size))
+        # The SM-P2P channel lands one rank's row after another; the others interleave ranks within a row.
+        self.received = allocate((runtime.world_size, rows, columns * 2) if self.sm_p2p
+                                 else (rows, columns * 2 * runtime.world_size))
         self.gather = PreparedAllGather(self.send.view(torch.bfloat16), self.received.view(torch.bfloat16),
             runtime=runtime, session=session, coordinator=coordinator, name=name)
 
@@ -2661,7 +2664,7 @@ class PreparedBroadcast:
         groups.append(tuple(group))
         self._unpack_groups = tuple(groups)
         self._row_bytes = columns * 2
-        self._world = runtime.world_size
+        self._world = 1 if self.sm_p2p else runtime.world_size
         register_finalizer(session, self.prepare)
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
@@ -2674,8 +2677,9 @@ class PreparedBroadcast:
         options = dict(OFFSETS=self._offsets, SIZES=self._sizes, BOOLS=self._bools, BLOCK=256, num_warps=4)
         grid = (triton.cdiv(max(self._sizes), 256), 1, 1)
         self._pack = prepare_triton(_broadcast_pack, (self._byte_views, self.send), grid, **options)
+        received = self.received.view(-1) if self.sm_p2p else self.received
         self._unpacks = tuple(prepare_triton(_broadcast_unpack,
-            (self.received, tuple(self._byte_views[index] for index in group)),
+            (received, tuple(self._byte_views[index] for index in group)),
             (triton.cdiv(max(self._sizes[index] for index in group), 256), 1, 1),
             OFFSETS=tuple(self._offsets[index] for index in group),
             SIZES=tuple(self._sizes[index] for index in group),
@@ -2706,6 +2710,8 @@ class PreparedBroadcast:
             send = torch.zeros(self.send_shape, dtype=torch.uint8, device=tensors[0].device)
         _broadcast_pack_call(list(tensors), send, self.handle)
         received = self.gather(send.view(torch.bfloat16)).view(torch.uint8)
+        if self.sm_p2p:
+            received = received.view(-1)
         # Aliased destinations keep their field order across separate stream-ordered launches.
         # Disjoint fields share one launch, including the ordinary sampling payload.
         for index, group in enumerate(self._unpack_groups):

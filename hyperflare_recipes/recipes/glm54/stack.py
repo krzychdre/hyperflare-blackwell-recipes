@@ -32,6 +32,7 @@ from .indexer import IndexMetadata
 from .mla import HIDDEN_SIZE, NUM_HEADS, QK_ROPE_HEAD_DIM, MLAScratch, _projection_activation_mode
 from .model import Glm54Config, Glm54TextConfig
 from .moe import MoeScratch
+from .sharding import max_local_attention_heads
 from .state import DecoderMetadata, DecoderState, resolve_page_geometry
 from .weights import ModelWeights, MoEWeights
 
@@ -835,7 +836,7 @@ class DecoderScratch:
 
         mla = MLAScratch.allocate(
             tokens,
-            NUM_HEADS // shard.world_size,
+            max_local_attention_heads(shard.world_size, NUM_HEADS),
             blocks,
             mode,
             device,
@@ -1162,6 +1163,7 @@ class PreparedGlm54Stack:
                 inv_freq=self.inv_freq,
                 num_valid_tokens=metadata.indexed.num_tokens,
                 steering=layer_steering,
+                world_size=weights.shard.world_size,
             )
             self.layers.append(layer)
             if self.loop_start <= index < self.loop_end:

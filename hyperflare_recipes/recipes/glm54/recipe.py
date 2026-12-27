@@ -32,6 +32,8 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 
+from .sharding import max_local_moe_intermediate_size
+
 # GLM-5.4 text and vision geometry constants kept free of PyTorch imports.
 _VOCAB_SIZE = 154_880
 _HIDDEN_SIZE = 6_144
@@ -165,8 +167,8 @@ def _nvfp4_draft_head_bytes(world_size: int) -> int:
 
 
 def _expert_scale_scratch_bytes(world_size: int) -> int:
-    """Shared 1-layer NVFP4 CSF scale-expansion workspace per rank (144 MiB at TP4, 72 MiB at TP8)."""
-    local = _MOE_INTERMEDIATE_SIZE // world_size
+    """Shared 1-layer NVFP4 CSF scale-expansion workspace per rank (144 MiB at TP4, 108 MiB at TP6, 72 MiB at TP8)."""
+    local = max_local_moe_intermediate_size(world_size, _MOE_INTERMEDIATE_SIZE)
     w13_rows = (2 * local + 127) // 128 * 128
     w2_cols = (local // 16 + 3) // 4 * 4
     return _NUM_EXPERTS * w13_rows * (_HIDDEN_SIZE // 16) + _NUM_EXPERTS * _HIDDEN_SIZE * w2_cols
@@ -379,6 +381,12 @@ class Glm54Parameters(RecipeParameters):
             draft_projection_quantization=None,
         )
 
+    def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
+        sizes = super().filter_world_sizes(world_sizes, context)
+        if self.prompt_logprobs is not None and self.prompt_logprobs.enabled and not self.multi_host:
+            sizes = tuple(size for size in sizes if size != 6)
+        return sizes
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         spec = self.speculation
@@ -393,6 +401,14 @@ class Glm54Parameters(RecipeParameters):
             and any(gpu.capability == (10, 3) for gpu in context.gpus)
         ):
             raise UsageError("--compress-expert-scales requires SM120/SM121 GPUs")
+        resolved_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
+        if (
+            self.prompt_logprobs is not None
+            and self.prompt_logprobs.enabled
+            and not self.multi_host
+            and resolved_world == 6
+        ):
+            raise UsageError("--prompt-logprobs is not supported on single-host GLM-5.4 TP6")
 
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
         costs = super().adjust_rank_costs(costs, context)
@@ -660,6 +676,15 @@ RECIPE = Recipe(
             device_bytes=_STORED_BYTES,
             draft_bytes=_DRAFT_BYTES,
         ),
+        Checkpoint(
+            alias="glm-5.4-nvfp4-xylolabs",
+            repository="Xylolabs/GLM-5.4-NVFP4",
+            revision="63e5d799090451d37c5e38696e42bb589de0d75f",
+            architecture="GlmLoopForConditionalGeneration",
+            stored_bytes=_STORED_BYTES,
+            device_bytes=_STORED_BYTES,
+            draft_bytes=_DRAFT_BYTES,
+        ),
     ),
     context=1_048_576,
     page_tokens=_PAGE_RECORDS,
@@ -678,10 +703,12 @@ RECIPE = Recipe(
     b12x_environment=MappingProxyType({"B12X_W4A16_A4_PREFILL": "1"}),
     ranks=MappingProxyType({
         4: _costs(speculating=True),
+        6: _costs(speculating=True),
         8: _costs(speculating=True),
     }),
     plain_ranks=MappingProxyType({
         4: _costs(speculating=False),
+        6: _costs(speculating=False),
         8: _costs(speculating=False),
     }),
 )

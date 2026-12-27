@@ -25,6 +25,7 @@ from .batch import PreparedBatch, gather_mrope_delta, pack_speculative_metadata
 from .contract import LOOP_SWA_WINDOW
 from .mla import HIDDEN_SIZE
 from .mtp import DraftMetadata, MTPScratch, PreparedGlm54MTP
+from .sharding import append_phase_variant
 from .stack import PreparedGlm54Stack
 from .state import LAST_MROPE_POSITION_REGION, MROPE_DELTA_REGION, DecoderMetadata
 
@@ -360,7 +361,11 @@ class PreparedSpeculativeDecode:
             torch.zeros_like(self.before) for _ in range(4)
         )
         self.operations = None
-        self.compilation_variant = "shared"
+        self.compilation_variant = self._phase_variant("shared")
+
+    def _phase_variant(self, base: str) -> str:
+        shard = self.owner.weights.shard
+        return append_phase_variant(base, shard.rank, shard.world_size)
 
     def _prepare_sharded_sampling(self):
         from hyperflare_recipes.components.vocabulary_logprobs import PreparedVocabularyParallelLogprobs
@@ -542,7 +547,7 @@ class PreparedSpeculativeDecode:
         )
         commit.prepare()
         self.operations = (target, proposals, verify, commit)
-        self.compilation_variant = (
+        self.compilation_variant = self._phase_variant(
             "grammar"
             if getattr(target, "grammar_delivery", None) is not None
             or getattr(commit, "grammar_delivery", None) is not None

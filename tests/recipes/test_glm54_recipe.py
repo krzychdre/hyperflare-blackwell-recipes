@@ -105,9 +105,19 @@ def test_glm54_registration_aliases_and_lazy_import():
     assert ckpt.architecture == "GlmLoopForConditionalGeneration"
     assert resolve(ckpt.repository).checkpoint is ckpt
     assert resolve(f"{ckpt.repository}@{ckpt.revision}").checkpoint is ckpt
+    xylolabs = resolve("glm-5.4-nvfp4-xylolabs").checkpoint
+    assert (xylolabs.repository, xylolabs.revision) == (
+        "Xylolabs/GLM-5.4-NVFP4",
+        "63e5d799090451d37c5e38696e42bb589de0d75f",
+    )
+    assert (xylolabs.stored_bytes, xylolabs.device_bytes, xylolabs.draft_bytes) == (
+        ckpt.stored_bytes,
+        ckpt.device_bytes,
+        ckpt.draft_bytes,
+    )
     assert RECIPE.context == 1_048_576
     assert RECIPE.page_tokens == 64
-    assert RECIPE.tensor_parallel == (4, 8)
+    assert RECIPE.tensor_parallel == (4, 6, 8)
     assert RECIPE.b12x_environment == {"B12X_W4A16_A4_PREFILL": "1"}
     assert RECIPE.sampling_defaults.as_dict() == {
         "temperature": 1.0,
@@ -220,9 +230,12 @@ def test_planner_rejects_tp4_resident_on_95g_sm120_and_accepts_offload():
 def test_planner_accepts_tp8_resident_on_95g_sm120_and_tp4_resident_on_180g():
     model = resolve("glm-5.4-nvfp4")
 
-    # 8x 95.59 GiB SM120: auto-selection skips TP4 (does not fit) and lands on TP8 resident.
+    # 8x 95.59 GiB SM120 selected explicitly: TP4 does not fit resident, TP8 does.
     gpus_8x96 = tuple(_gpu(i, SM120_96G_BYTES, (12, 0), total_bytes=96 * GIB) for i in range(8))
-    tp8_plan = planning.plan(model.recipe, model.checkpoint, gpus_8x96, parameters=model.recipe.parameters, reserve_bytes=0)
+    tp8_plan = planning.plan(
+        model.recipe, model.checkpoint, gpus_8x96, selected=tuple(range(8)),
+        parameters=model.recipe.parameters, reserve_bytes=0,
+    )
     assert tp8_plan.fits
     assert tp8_plan.world_size == 8
     assert 52.5 * GIB < tp8_plan.weights_bytes < 53.5 * GIB

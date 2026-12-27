@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -28,11 +28,12 @@ from hyperflare_recipes.components.expert_overlap import (
     weight_format_signature,
 )
 from hyperflare_recipes.components.linear import UnquantizedProjection
-from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
+from hyperflare_recipes.components.mlp import MLPScratch, MLPWeights, PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
+from .sharding import SUPPORTED_WORLD_SIZES, max_local_moe_intermediate_size
 from .weights import BF16ExpertWeights, MoEWeights
 
 HIDDEN_SIZE = 6144
@@ -40,8 +41,7 @@ NUM_EXPERTS = 256
 TOP_K = 8
 MOE_INTERMEDIATE_SIZE = 2048
 ROUTED_SCALING_FACTOR = 2.5
-SUPPORTED_WORLD_SIZES = (1, 2, 4, 8)
-SUPPORTED_LOCAL_INTERMEDIATES = tuple(MOE_INTERMEDIATE_SIZE // w for w in SUPPORTED_WORLD_SIZES)
+SUPPORTED_LOCAL_INTERMEDIATES = (2048, 1024, 512, 384, 320, 256, 128)
 
 
 def _expert_geometry(experts) -> tuple[int, int, int]:
@@ -72,6 +72,12 @@ def _shared_activation_mode(shared_weights) -> str:
     return "auto"
 
 
+def _mlp_intermediate_size(mlp_weights: MLPWeights) -> int:
+    gate_up = mlp_weights.gate_up
+    rows = int(gate_up.shape[0]) if isinstance(gate_up, torch.Tensor) else int(gate_up.out_features)
+    return rows // 2
+
+
 @dataclass(frozen=True)
 class MoeScratch:
     """Caller-owned router, shared-expert, and routed-expert buffers for one GLM-5.4 MoE layer."""
@@ -85,7 +91,7 @@ class MoeScratch:
     @classmethod
     def allocate(cls, tokens: int, world_size: int, device, *, buffers=None) -> MoeScratch:
         if world_size not in SUPPORTED_WORLD_SIZES:
-            raise ValueError("GLM-5.4 experts require one, two, four, or eight tensor-parallel ranks")
+            raise ValueError(f"GLM-5.4 experts require world_size in {SUPPORTED_WORLD_SIZES}, got {world_size!r}")
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("GLM-5.4 MoE scratch requires positive token capacity")
 
@@ -102,7 +108,7 @@ class MoeScratch:
             shared=MLPScratch.allocate(
                 tokens,
                 HIDDEN_SIZE,
-                MOE_INTERMEDIATE_SIZE // world_size,
+                max_local_moe_intermediate_size(world_size, MOE_INTERMEDIATE_SIZE),
                 device,
                 buffers=buffers,
             ),
@@ -120,6 +126,27 @@ class MoeScratch:
             routed=self.routed[:tokens],
             output=self.output[:tokens],
         )
+
+    def for_shared_intermediate(self, shared_inter: int) -> MoeScratch:
+        """Shrink the shared-expert workspace to ``shared_inter`` columns without copying.
+
+        The smaller buffers are flat prefixes of the larger storage, self-consistent
+        workspaces rather than a logical column slice of the parent.
+        """
+        if shared_inter == self.shared.intermediate.shape[1]:
+            return self
+        if not 0 < shared_inter < self.shared.intermediate.shape[1]:
+            raise ValueError(
+                f"GLM-5.4 MoE scratch view requires a positive shared-expert width below "
+                f"{self.shared.intermediate.shape[1]}, got {shared_inter!r}"
+            )
+        tokens = int(self.shared.output.shape[0])
+        shared = MLPScratch(
+            gate_up=self.shared.gate_up.reshape(-1)[: tokens * 2 * shared_inter].view(tokens, 2 * shared_inter),
+            intermediate=self.shared.intermediate.reshape(-1)[: tokens * shared_inter].view(tokens, shared_inter),
+            output=self.shared.output,
+        )
+        return replace(self, shared=shared)
 
 
 class PreparedGlm54Moe:
@@ -146,6 +173,8 @@ class PreparedGlm54Moe:
         reserve_sms: int = 0,
         num_valid_tokens: torch.Tensor | None = None,
         combine_output: bool = True,
+        world_size: int,
+        tune_overlap: bool = True,
     ) -> None:
         gate = module.gate
         if (
@@ -170,7 +199,7 @@ class PreparedGlm54Moe:
         ):
             raise ValueError(
                 f"GLM-5.4 MoE requires {NUM_EXPERTS} experts, hidden_size={HIDDEN_SIZE}, "
-                f"and TP1/TP2/TP4/TP8 intermediate partition in {SUPPORTED_LOCAL_INTERMEDIATES}, "
+                f"and intermediate partition in {SUPPORTED_LOCAL_INTERMEDIATES}, "
                 f"got ({num_experts}, {hidden_size}, {local_intermediate})"
             )
         if (
@@ -180,11 +209,13 @@ class PreparedGlm54Moe:
             or source.shape[1] != HIDDEN_SIZE
         ):
             raise ValueError(f"GLM-5.4 MoE input must match BF16 [tokens, {HIDDEN_SIZE}] scratch")
-        if scratch.shared.intermediate.shape[1] != local_intermediate:
+        shared_inter = _mlp_intermediate_size(weights.shared)
+        if shared_inter not in SUPPORTED_LOCAL_INTERMEDIATES:
             raise ValueError(
-                f"GLM-5.4 shared-expert intermediate width ({scratch.shared.intermediate.shape[1]}) "
-                f"must match routed-expert partition ({local_intermediate})"
+                f"GLM-5.4 shared-expert intermediate width must be in {SUPPORTED_LOCAL_INTERMEDIATES}, "
+                f"got {shared_inter}"
             )
+        scratch = scratch.for_shared_intermediate(shared_inter)
 
         self.source: torch.Tensor | None = source
         self.scratch: MoeScratch | None = scratch
@@ -227,7 +258,7 @@ class PreparedGlm54Moe:
         self._has_num_valid_tokens = num_valid_tokens is not None
         self._prefill = bool(prefill)
         self._trial_combine_output = bool(combine_output)
-        self._sh_intermediate = int(scratch.shared.intermediate.shape[1])
+        self._sh_intermediate = shared_inter
         self._schedule_handle = None
         self._schedule_base_sig = None
         self._overlap_owner = None
@@ -307,14 +338,14 @@ class PreparedGlm54Moe:
             )
             self.concurrent_shared = self._overlap_owner
             self.shared_expert_schedule = default_schedule
-            if session_autotune_enabled(session) and not is_offloaded:
-                world_size = MOE_INTERMEDIATE_SIZE // local_intermediate
+            if tune_overlap and session_autotune_enabled(session) and not is_offloaded:
                 self._schedule_base_sig = {
                     "recipe": "glm54",
                     "cls": "PreparedGlm54Moe",
                     "num_experts": NUM_EXPERTS,
                     "top_k": TOP_K,
                     "routed_intermediate": local_intermediate,
+                    "shared_intermediate": self._sh_intermediate,
                     "world_size": world_size,
                     "prefill": bool(prefill),
                     "a4_prefill": bool(use_a4_prefill),

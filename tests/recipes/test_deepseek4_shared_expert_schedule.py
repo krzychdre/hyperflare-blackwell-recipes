@@ -201,11 +201,12 @@ def test_geometry_and_materialized_expert_plan_separate_cohorts(session, monkeyp
     report = tune_shared_expert_schedules(session)
     assert len(report) == len(variants) + 1
     assert all(record["targets"] == 1 for record in report)
+    # Every variant is its own geometry; only the default layer and its different-plan twin share one.
     geometries = [record["geometry"] for record in report]
-    assert geometries[-1] == geometries[0]
-    for i, geometry in enumerate(geometries[:-1]):
-        assert geometry not in geometries[:i], variants[i]
-    signature = geometries[0]["routed_signature"]
+    twins = [geometry for geometry in geometries if geometries.count(geometry) == 2]
+    assert len({repr(geometry) for geometry in geometries}) == len(variants)
+    assert len(twins) == 2
+    signature = twins[0]["routed_signature"]
     assert signature["recipe"] == "deepseek4"
     assert signature["shared_gate_up_format"]["shape"] == (32, 16)
     assert signature["shared_down_format"]["shape"] == (16, 16)

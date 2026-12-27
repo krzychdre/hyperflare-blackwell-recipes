@@ -22,6 +22,7 @@ from .indexer import IndexMetadata
 from .mla import HIDDEN_SIZE, NUM_HEADS, MLAScratch, PreparedGlm54MLA, _output_width, _projection_activation_mode
 from .model import Glm54Attention, Glm54Config, Glm54MoE, Glm54TextConfig
 from .moe import SUPPORTED_WORLD_SIZES, MoeScratch, PreparedGlm54Moe
+from .sharding import TP6_FUSED_REDUCE_MAX_ROWS, max_local_attention_heads
 from .state import MLAState
 
 JOINED_WIDTH = 2 * HIDDEN_SIZE
@@ -93,7 +94,7 @@ class MTPScratch:
             hidden=buf(HIDDEN_SIZE),
             attention=MLAScratch.allocate(
                 tokens,
-                NUM_HEADS // world_size,
+                max_local_attention_heads(world_size, NUM_HEADS),
                 blocks,
                 mode,
                 device,
@@ -505,7 +506,10 @@ class PreparedGlm54MTP:
         if scratch.moe is None:
             raise ValueError("GLM-5.4 MTP drafting requires scratch.moe to be allocated")
 
-        self.fused_attention_reduce = PreparedAllReduceRMSNorm.fits(runtime, scratch.attention.output)
+        allow_fused_reduce = world_size != 6 or rows <= TP6_FUSED_REDUCE_MAX_ROWS
+        self.fused_attention_reduce = (
+            allow_fused_reduce and PreparedAllReduceRMSNorm.fits(runtime, scratch.attention.output)
+        )
         if self.fused_attention_reduce:
             self.attention_reduce = PreparedAllReduceRMSNorm(
                 scratch.attention.output,
@@ -538,9 +542,13 @@ class PreparedGlm54MTP:
             workspace=workspace,
             prefill=mode == "prefill",
             num_valid_tokens=metadata.num_tokens,
+            world_size=world_size,
+            tune_overlap=world_size != 6,
         )
 
-        self.fused_mlp_reduce = PreparedAllReduceRMSNorm.fits(runtime, scratch.moe.routed)
+        self.fused_mlp_reduce = (
+            allow_fused_reduce and PreparedAllReduceRMSNorm.fits(runtime, scratch.moe.routed)
+        )
         if self.fused_mlp_reduce:
             self.mlp_reduce = PreparedAllReduceRMSNorm(
                 scratch.moe.routed,

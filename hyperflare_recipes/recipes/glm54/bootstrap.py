@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -21,6 +21,8 @@ from hyperflare_recipes.components.collectives import (
     create_all_gather_runtime,
     create_all_reduce_runtime,
     create_prefill_dma_all_reduce_runtime,
+    create_sm_all_gather_runtime,
+    enter_runtime_capture,
     one_shot_all_reduce_tokens,
 )
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
@@ -74,6 +76,7 @@ from .model import Glm54Config, Glm54VisionModel
 from .moe import SUPPORTED_WORLD_SIZES
 from .pool import ContinuationPool, page_bytes
 from .recipe import RECIPE, Glm54Parameters
+from .sharding import max_local_moe_intermediate_size
 from .speculative import PreparedPrefill, PreparedSpeculativeDecode, SpeculativePreparation
 from .stack import DecoderScratch, PreparedGlm54Stack
 from .state import DecoderMetadata, continuation_layout
@@ -148,6 +151,24 @@ def _capture_trial_graphs(
         warmup_storage=None,
     )
     return trials
+
+
+class _CaptureCollectives:
+    """Enter ``capture()`` on every distinct collective runtime while graphs record."""
+
+    def __init__(self, *collectives):
+        unique = {}
+        for item in collectives:
+            if item is not None:
+                unique[id(item)] = item
+        self._items = tuple(unique.values())
+
+    @contextmanager
+    def capture(self, stream=None):
+        with ExitStack() as stack:
+            for item in self._items:
+                stack.enter_context(enter_runtime_capture(item, stream=stream))
+            yield
 
 
 @dataclass(frozen=True)
@@ -270,7 +291,10 @@ class PreparationConfig(BasePreparationConfig):
             )
             or any(type(d) is not int or d < 0 for d in self.devices)
         ):
-            raise ValueError("GLM-5.4 requires one, two, four, or eight distinct CUDA devices")
+            raise ValueError("GLM-5.4 requires one, two, four, six, or eight distinct CUDA devices")
+        spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
+        if self.prompt_logprobs and len(self.devices) == 6 and not spans_hosts:
+            raise ValueError("--prompt-logprobs is not supported on single-host GLM-5.4 TP6")
 
         for name in ("context", "prefill_chunk_size", "max_active", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
@@ -524,7 +548,7 @@ def prepare_rank(
         num_layers=num_moe_layers,
         num_experts=snapshot_text.n_routed_experts,
         hidden_size=snapshot_text.hidden_size,
-        intermediate_size=snapshot_text.moe_intermediate_size // shard.world_size,
+        intermediate_size=max_local_moe_intermediate_size(shard.world_size, snapshot_text.moe_intermediate_size),
         top_k=snapshot_text.num_experts_per_tok,
         kernel_cache=config.kernel_cache,
         manifest=manifest,
@@ -721,13 +745,29 @@ def prepare_rank(
                     hidden_size=hidden_size,
                     ipc=ipc,
                 )
-                vocabulary_collective = create_all_gather_runtime(
-                    group,
-                    device,
-                    max_rows=sample_rows,
-                    columns=local_vocab * shard.world_size,
-                    ipc=ipc,
+                # DcpAllToAll has no world_size 6; the SM-P2P channel gathers the vocabulary shards instead.
+                vocabulary_collective = (
+                    create_sm_all_gather_runtime(
+                        group,
+                        device,
+                        max_bytes=sample_rows * local_vocab * shard.world_size * 2,
+                        ipc=ipc,
+                    )
+                    if shard.world_size == 6
+                    else create_all_gather_runtime(
+                        group,
+                        device,
+                        max_rows=sample_rows,
+                        columns=local_vocab * shard.world_size,
+                        ipc=ipc,
+                    )
                 )
+            # PCIeSmP2PAllGather records into CUDA graphs only inside its capture() context.
+            capture_collectives = (
+                _CaptureCollectives(collective, prefill_collective, vocabulary_collective)
+                if shard.world_size == 6
+                else collective
+            )
 
             tuning_payload = {
                 "config": json.loads((snapshot / "config.json").read_text()),
@@ -741,6 +781,7 @@ def prepare_rank(
                 "expert_activation": expert_activation,
                 "paged_swa": config.paged_swa,
                 "host_embedding": config.host_embedding,
+                "tp6_layout": "period3-align64",
             }
             forward_namespace = dict(tiered.identity_fields())
             if config.mtp:
@@ -1193,7 +1234,7 @@ def prepare_rank(
             device=device,
             stream=stream,
             graph_pool=graph_pool,
-            collective=collective,
+            collective=capture_collectives,
             coordinator=coordinator,
             progress=progress,
             core_storage=core_storage,
@@ -1280,7 +1321,7 @@ def prepare_rank(
             device=device,
             stream=stream,
             pool=graph_pool,
-            collective=collective,
+            collective=capture_collectives,
             coordinator=coordinator,
             compile_decoder=config.compile_decoder,
             progress=progress,

@@ -16,6 +16,7 @@ from ignition.components.sampling import PreparedSampling
 from ignition.components.state import scatter_rows
 
 from .batch import PreparedBatch
+from .sharding import append_phase_variant
 from .stack import PreparedGlm54Stack
 from .state import LAST_MROPE_POSITION_REGION, DecoderMetadata
 
@@ -114,10 +115,15 @@ class PreparedGeneration:
         self.completion.functional(session=session)
         self.batch.functional()
         self.decoder.functional(session=session)
-        self.compilation_variant = (
-            ("sample.g" if getattr(self.completion, "grammar_delivery", None) is not None else "sample")
-            if self.sample
-            else ("record_feedback" if decoder.full_feedback else "record")
+        shard = decoder.weights.shard
+        self.compilation_variant = append_phase_variant(
+            (
+                ("sample.g" if getattr(self.completion, "grammar_delivery", None) is not None else "sample")
+                if self.sample
+                else ("record_feedback" if decoder.full_feedback else "record")
+            ),
+            shard.rank,
+            shard.world_size,
         )
 
     def rebind_pages(self, pages=None) -> None:

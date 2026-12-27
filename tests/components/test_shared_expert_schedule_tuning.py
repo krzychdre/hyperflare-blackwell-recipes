@@ -22,6 +22,7 @@ from hyperflare_recipes.components.expert_overlap import (
     SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE,
     SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_PRE_ROUTE,
     ConcurrentSharedExpert,
+    SharedExpertScheduleKey,
     active_sm_count_for_device,
     candidate_shared_expert_schedules,
     default_shared_expert_schedule,
@@ -649,9 +650,10 @@ def test_glm53_moe_schedule_registration_dedup_and_binding(monkeypatch):
     assert glm_no_ov.concurrent_shared is None
 
     # 3. autotune=True: two identical rows=4 layers coalesce into ONE race; rows=1 gets a second race.
+    # Groups race in sorted geometry order, so rows=1 races before rows=4.
     events = _install_fake_race_harness(
         monkeypatch,
-        winner={0: SHARED_EXPERT_SCHEDULE_SERIAL, 1: SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED},
+        winner={0: SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED, 1: SHARED_EXPERT_SCHEDULE_SERIAL},
     )
     on_session = SimpleNamespace(autotune=True, autotune_effort="default")
     layer0 = _make_glm(4, session=on_session, overlap=True)
@@ -663,8 +665,8 @@ def test_glm53_moe_schedule_registration_dedup_and_binding(monkeypatch):
     assert len(report) == 2
     assert len(events["race_calls"]) == 2
     assert len(events["race_sessions"]) == 1  # Shared race session across both keys.
-    assert report[0]["targets"] == 2 and report[0]["implementation"] == "serial"
-    assert report[1]["targets"] == 1 and report[1]["implementation"] == "overlap_deferred"
+    assert report[0]["targets"] == 1 and report[0]["implementation"] == "overlap_deferred"
+    assert report[1]["targets"] == 2 and report[1]["implementation"] == "serial"
     assert has_shared_expert_schedule_targets(on_session) is False
 
     # Both rows=4 layers bound "serial" (concurrent_shared disabled) and run serially.
@@ -1254,14 +1256,6 @@ def test_heterogeneous_layers_and_child_plan_differences_never_coalesce(monkeypa
             workspace=ScratchArena("cpu", overlap=True),
         )
 
-    events = _install_fake_race_harness(
-        monkeypatch,
-        winner={
-            0: SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE,
-            1: SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED,
-            2: SHARED_EXPERT_SCHEDULE_SERIAL,
-        },
-    )
     session = SimpleNamespace(autotune=True, autotune_effort="default")
     # Layer A: inter=256, impl=k_a
     layer_a = _make(256, None, session)
@@ -1269,6 +1263,18 @@ def test_heterogeneous_layers_and_child_plan_differences_never_coalesce(monkeypa
     layer_b = _make(512, None, session)
     # Layer C: same static key as Layer A (inter=256), but DIFFERENT materialized child plan (impl=k_b)!
     layer_c = _make(256, None, session)
+    # The fake race picks its winner by call number; groups race in sorted key order.
+    winners = {
+        layer_a: SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE,
+        layer_b: SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED,
+        layer_c: SHARED_EXPERT_SCHEDULE_SERIAL,
+    }
+    registry = expert_overlap._session_schedule_registry(session, create=False)
+    winner_by_call = {
+        call: winners[entries[0].apply_schedule.__self__]
+        for call, (_, _, entries) in enumerate(registry._grouped_entries())
+    }
+    events = _install_fake_race_harness(monkeypatch, winner=winner_by_call)
 
     report = tune_shared_expert_schedules(session)
     assert len(report) == 3
@@ -1277,6 +1283,36 @@ def test_heterogeneous_layers_and_child_plan_differences_never_coalesce(monkeypa
     assert layer_b.shared_expert_schedule == SHARED_EXPERT_SCHEDULE_OVERLAP_DEFERRED
     assert layer_c.shared_expert_schedule == SHARED_EXPERT_SCHEDULE_SERIAL
     assert layer_c.concurrent_shared is None
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0)], ids=["rank0_first", "rank1_first"])
+def test_registry_grouped_entries_order_is_independent_of_insertion_order(order):
+    """Rotated ranks register their first layer in a different order; every rank must race groups in one order."""
+    targets = (
+        (256, "digest-a"),
+        (384, "digest-b"),
+        (256, "digest-b"),
+    )
+    tuning = expert_overlap.SharedExpertScheduleTuning()
+    for index in order:
+        sh_intermediate, plan_digest = targets[index]
+        tuning.register(
+            key=SharedExpertScheduleKey(
+                hidden=16, sh_intermediate=sh_intermediate, routed_signature="glm54-tp6", rows=4, active_sms=48
+            ),
+            default_schedule=SHARED_EXPERT_SCHEDULE_SERIAL,
+            make_trial=lambda: None,
+            apply_schedule=lambda schedule: None,
+            plan_signature=lambda digest=plan_digest: digest,
+        )
+
+    grouped = tuning._grouped_entries()
+
+    assert [(key.sh_intermediate, plan_sig) for key, plan_sig, _ in grouped] == [
+        (256, "digest-a"),
+        (256, "digest-b"),
+        (384, "digest-b"),
+    ]
 
 
 def test_registry_tune_passes_same_single_rank_coordinator_to_session_and_race(monkeypatch):

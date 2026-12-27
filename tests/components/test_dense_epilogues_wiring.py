@@ -1826,6 +1826,48 @@ def test_prepared_fused_swiglu_down_uses_scratch_arena_and_releases_decl_refs(
     assert arena.nbytes == 0
 
 
+def test_fused_swiglu_down_scratch_views_accept_unequal_tp_widths():
+    """Ranks with different shared-expert widths register one uint8 buffer each, so ScratchArena.finalize accepts both."""
+    from ignition.preparation.scratch import ScratchArena, _shared_views
+
+    rows = 64
+    layouts = tuple(
+        (
+            ((rows, width), torch.float8_e4m3fn),
+            ((1, 1), torch.uint8),
+            ((1, 1, width // 128, 32, 4, 4), torch.uint8),
+        )
+        for width in (256, 384)
+    )
+    device = torch.device("cpu")
+    recorded = []
+    for layout in layouts:
+        arena = ScratchArena(device, overlap=False)
+        arena._recorded_views = []
+        values, scale_rows, scale_mma = dense_epilogues._mxfp8_bases_from_workspace(
+            arena, layout, rows, device
+        )
+        recorded.append(tuple(arena._recorded_views))
+        arena._recorded_views = None
+
+        bases = (values, scale_rows, scale_mma)
+        assert tuple((tuple(base.shape), base.dtype) for base in bases) == layout
+        assert all(base.is_contiguous() for base in bases)
+        assert values.data_ptr() == arena.tensor.data_ptr()
+        assert all(
+            base.untyped_storage().data_ptr() == arena.tensor.data_ptr()
+            for base in bases
+        )
+        assert torch.all(scale_mma == 127)
+
+    # finalize() only equalizes one-dimensional uint8 buffers across ranks.
+    for calls, layout in zip(recorded, layouts):
+        nbytes = dense_epilogues._mxfp8_activation_bases_nbytes(layout)
+        assert calls == ((((nbytes,), torch.uint8),),)
+    # Both ranks bind the wider rank's buffer; typed bases stay rank-local.
+    assert _shared_views(recorded) == [recorded[1][0]]
+
+
 def test_prepared_fused_swiglu_down_provides_benchmark_call_for_multicandidate_racing(
     monkeypatch,
 ):

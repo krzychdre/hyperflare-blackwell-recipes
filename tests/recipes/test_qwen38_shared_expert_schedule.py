@@ -328,12 +328,19 @@ def test_trial_forward_serialization_and_gate_plan(session, packed):
 
 
 def test_arena_rebind_registers_once_and_separate_gate_plans_race_separately(session, monkeypatch):
-    events = _install_fake_race_harness(monkeypatch, winner={0: "serial", 1: "overlap_deferred"})
     first, second, other = (_layer(session) for _ in range(3))
     session.finalize(rebind=True)
     other.shared.gate_projection.plan = _FakePlan("different.gate")
+    # The fake race picks its winner by call number; the lone `other` cohort races first or second
+    # depending on its plan digest, so key the winner by cohort size instead.
+    registry = overlap._session_schedule_registry(session, create=False)
+    winner_by_call = {
+        call: "overlap_deferred" if len(entries) == 1 else "serial"
+        for call, (_, _, entries) in enumerate(registry._grouped_entries())
+    }
+    events = _install_fake_race_harness(monkeypatch, winner=winner_by_call)
     report = overlap.tune_shared_expert_schedules(session)
-    assert [row["targets"] for row in report] == [2, 1]
+    assert sorted(row["targets"] for row in report) == [1, 2]
     assert [kwargs["default"] for _, kwargs in events["race_calls"]] == ["overlap_deferred"] * 2
     assert set(events["validated_schedules"]) == set(overlap.BASE_SHARED_EXPERT_SCHEDULES)
     assert first._overlap_owner is second._overlap_owner is None

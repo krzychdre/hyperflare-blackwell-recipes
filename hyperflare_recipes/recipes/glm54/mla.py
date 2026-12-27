@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from b12x.attention import sparse_mla
@@ -111,7 +111,7 @@ class MLAScratch:
             raise ValueError(f"GLM-5.4 MLA scratch requires positive token capacity, got {tokens!r}")
         if heads not in SUPPORTED_LOCAL_HEADS:
             raise ValueError(
-                f"GLM-5.4 MLA requires TP1/TP2/TP4/TP8 local head count in {SUPPORTED_LOCAL_HEADS}, got {heads!r}"
+                f"GLM-5.4 MLA requires local head count in {SUPPORTED_LOCAL_HEADS}, got {heads!r}"
             )
         if type(blocks) is not int or blocks <= 0:
             raise ValueError(f"GLM-5.4 MLA scratch requires positive block capacity, got {blocks!r}")
@@ -184,6 +184,33 @@ class MLAScratch:
             selected_lengths=index.selected_lengths if index is not None else self.selected_lengths[:tokens],
             swa_selected_indices=None if self.swa_selected_indices is None else self.swa_selected_indices[:tokens],
             swa_selected_lengths=None if self.swa_selected_lengths is None else self.swa_selected_lengths[:tokens],
+        )
+
+    def for_heads(self, local_heads: int) -> MLAScratch:
+        """Shrink the head-indexed workspace to ``local_heads`` heads without copying.
+
+        ``tensor[:, :local_heads, :]`` is not contiguous for more than one token and
+        sparse MLA rejects it, so each buffer is cut as a flat prefix of the storage:
+        a self-consistent workspace, not a logical head slice of the parent.
+        """
+        if local_heads == self.query.shape[1]:
+            return self
+        if local_heads not in SUPPORTED_LOCAL_HEADS or local_heads > self.query.shape[1]:
+            raise ValueError(
+                f"GLM-5.4 MLA scratch view requires local head count in {SUPPORTED_LOCAL_HEADS} "
+                f"not above {self.query.shape[1]}, got {local_heads!r}"
+            )
+        tokens = int(self.query.shape[0])
+
+        def prefix(tensor: torch.Tensor, width: int) -> torch.Tensor:
+            return tensor.reshape(-1)[: tokens * local_heads * width].view(tokens, local_heads, width)
+
+        return replace(
+            self,
+            query=prefix(self.query, QK_HEAD_DIM),
+            absorbed_query=prefix(self.absorbed_query, ABSORBED_HEAD_DIM),
+            attended=prefix(self.attended, KV_LORA_RANK),
+            expanded=prefix(self.expanded, V_HEAD_DIM),
         )
 
 
@@ -316,7 +343,9 @@ class PreparedGlm54MLA:
             raise ValueError("GLM-5.4 MLA cannot combine dual_bank=True with cache_only=True")
 
         blocks_per_page = _validate_blocks_per_page(page_tokens)
-        rows, heads = int(scratch.query.shape[0]), int(scratch.query.shape[1])
+        rows = int(scratch.query.shape[0])
+        heads = int(weights["kv_b_proj"].shape[0])
+        scratch = scratch.for_heads(heads)
         device = source.device
         if heads not in SUPPORTED_LOCAL_HEADS:
             raise ValueError(
@@ -783,6 +812,7 @@ class PreparedGlm54MLA:
         cycle1_metadata = self.metadata if metadata is None else metadata
         if cycle1_scratch is None or cycle1_metadata is None:
             raise ValueError("prepare_cycle1 requires active scratch and metadata")
+        cycle1_scratch = cycle1_scratch.for_heads(self.heads)
         if cycle1_scratch.swa_selected_indices is None or cycle1_scratch.swa_selected_lengths is None:
             raise ValueError("prepare_cycle1 requires scratch SWA selection buffers")
         if int(cycle1_scratch.query.shape[0]) != self.rows or int(cycle1_scratch.query.shape[1]) != self.heads:

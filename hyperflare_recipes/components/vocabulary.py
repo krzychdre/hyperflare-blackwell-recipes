@@ -8,7 +8,7 @@ import torch
 
 from ignition.preparation.persistent import persistent_empty
 
-from hyperflare_recipes.components.collectives import PreparedAllGather
+from hyperflare_recipes.components.collectives import PreparedAllGather, _sm_p2p_all_gather
 from .linear import QuantizedProjection, UnquantizedProjection
 
 
@@ -116,7 +116,12 @@ class PreparedVocabularyProjection:
             raise ValueError("vocabulary shards must cover every output token")
         self.gather_rows = min(rows, output.shape[0])
         self.gather_columns = columns
-        max_rows = None if runtime is None else getattr(runtime, "max_batch_size", None)
+        self.sm_p2p = runtime is not None and _sm_p2p_all_gather(runtime)
+        max_rows = (
+            runtime.shard_capacity // (local_output.shape[1] * local_output.element_size())
+            if self.sm_p2p
+            else None if runtime is None else getattr(runtime, "max_batch_size", None)
+        )
         if max_rows is None or self.gather_rows <= max_rows:
             self.gather_chunk = self.gather_rows
             self.gather_remainder = 0
@@ -137,18 +142,22 @@ class PreparedVocabularyProjection:
             if columns == output.shape[1]
             else _alloc_gather((self.gather_rows, columns))
         )
-        gather_dst = (
-            self.gathered
-            if self.gather_chunk >= self.gather_rows
-            else self.gathered[:self.gather_chunk]
+
+        def _gather_target(rows_n, row_major):
+            return _alloc_gather((world, rows_n, local_output.shape[1])) if self.sm_p2p else row_major
+
+        gather_dst = _gather_target(
+            self.gather_chunk,
+            self.gathered if self.gather_chunk >= self.gather_rows else self.gathered[:self.gather_chunk],
         )
         self.gather = PreparedAllGather(local_output[:self.gather_chunk], gather_dst, runtime=runtime,
             session=session, coordinator=coordinator, name=f"{name}.gather")
         if self.gather_remainder:
             tail_start = self.gather_rows - self.gather_remainder
+            tail_dst = _gather_target(self.gather_remainder, self.gathered[tail_start:self.gather_rows])
             self.gather_tail = PreparedAllGather(
                 local_output[tail_start:self.gather_rows],
-                self.gathered[tail_start:self.gather_rows],
+                tail_dst,
                 runtime=runtime,
                 session=session,
                 coordinator=coordinator,
@@ -174,13 +183,32 @@ class PreparedVocabularyProjection:
                 self.gathered = None
         return self
 
+    def _unpack_sm_p2p(self, rank_out, rows_n):
+        """Return rank-major shards [world, rows, columns] as row-major logits [rows, world * columns]."""
+        return rank_out.transpose(0, 1).reshape(rows_n, self.gather_columns)
+
+    def _gather_sm_p2p(self, projected, gathered):
+        """Gather `projected` rows through the SM-P2P channel into row-major `gathered`."""
+        full_end = self.gather_rows - self.gather_remainder
+        for start in range(0, full_end, self.gather_chunk):
+            rank_out = self.gather(projected[start:start + self.gather_chunk])
+            gathered[start:start + self.gather_chunk].copy_(
+                self._unpack_sm_p2p(rank_out, self.gather_chunk))
+        if self.gather_remainder:
+            rank_out = self.gather_tail(projected[full_end:self.gather_rows])
+            gathered[full_end:].copy_(self._unpack_sm_p2p(rank_out, self.gather_remainder))
+        return gathered
+
     def __call__(self, source, *, row_indices=None):
         row_indices = self.row_indices if row_indices is None else row_indices
         if self.output is None:
             projected = self.projection(source)
             if self.local_only:
                 return projected if row_indices is None else projected[row_indices]
-            if self.gather_chunk >= self.gather_rows:
+            if self.sm_p2p:
+                gathered = self._gather_sm_p2p(projected[:self.gather_rows], torch.empty(
+                    (self.gather_rows, self.gather_columns), dtype=projected.dtype, device=source.device))
+            elif self.gather_chunk >= self.gather_rows:
                 gathered = self.gather(projected[:self.gather_rows])
             else:
                 full_end = self.gather_rows - self.gather_remainder
@@ -211,7 +239,9 @@ class PreparedVocabularyProjection:
                 self.output.copy_(projected[row_indices])
             return self.output
         projected = self.projection(source)
-        if self.gather_chunk >= self.gather_rows:
+        if self.sm_p2p:
+            gathered = self._gather_sm_p2p(projected[:self.gather_rows], self.gathered)
+        elif self.gather_chunk >= self.gather_rows:
             gathered = self.gather(projected[:self.gather_rows])
         else:
             full_end = self.gather_rows - self.gather_remainder

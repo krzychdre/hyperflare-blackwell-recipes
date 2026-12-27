@@ -769,10 +769,12 @@ def _mxfp8_bases_from_workspace(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Slice declaration or bound MXFP8 activation bases from preparation workspace when available."""
     if isinstance(workspace, ScratchArena):
-        values, scale_rows, scale_mma = workspace.views(*encoded_layout)
-        if rows % 128 != 0 and fill_mtail and device.type != "meta":
-            scale_mma.fill_(127)
-        return values, scale_rows, scale_mma
+        storage, = workspace.views(
+            ((_mxfp8_activation_bases_nbytes(encoded_layout),), torch.uint8)
+        )
+        return mxfp8_bases_from_byte_buffer(
+            storage, encoded_layout, rows, fill_mtail=fill_mtail
+        )
     if (
         isinstance(workspace, torch.Tensor)
         and workspace.dtype == torch.uint8

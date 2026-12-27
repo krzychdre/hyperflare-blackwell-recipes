@@ -195,11 +195,15 @@ def test_distinct_geometry_and_child_plans_do_not_coalesce(session, monkeypatch)
     report = tune_shared_expert_schedules(session)
     assert len(report) == len(variants) + 1
     assert all(entry["targets"] == 1 for entry in report)
-    assert report[0]["geometry"] == report[-1]["geometry"]
-    signatures = [entry["geometry"]["routed_signature"] for entry in report[:-1]]
-    assert signatures[0]["recipe"] == "minimax_m3"
-    assert signatures[0]["integrated_routing"] is True
-    assert signatures[3]["grouped_output"] is True
+    # Every variant is its own geometry; only the default layer and its different-plan twin share one.
+    geometries = [entry["geometry"] for entry in report]
+    twins = [geometry for geometry in geometries if geometries.count(geometry) == 2]
+    assert len({repr(geometry) for geometry in geometries}) == len(variants)
+    assert len(twins) == 2
+    signature = twins[0]["routed_signature"]
+    assert signature["recipe"] == "minimax_m3"
+    assert signature["integrated_routing"] is True
+    assert sum(entry["geometry"]["routed_signature"]["grouped_output"] is True for entry in report) == 1
     assert different_plan.concurrent is different_plan._overlap_owner is None
 
 

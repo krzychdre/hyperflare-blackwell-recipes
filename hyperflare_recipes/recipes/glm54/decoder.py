@@ -27,6 +27,7 @@ from .contract import LOOP_SWA_WINDOW, PAGE_RECORDS
 from .indexer import IndexMetadata
 from .mla import HIDDEN_SIZE, NUM_HEADS, MLAScratch, PreparedGlm54MLA
 from .moe import SUPPORTED_WORLD_SIZES, MoeScratch, PreparedGlm54Moe
+from .sharding import TP6_FUSED_REDUCE_MAX_ROWS, max_local_attention_heads
 from .state import MLAState
 from .weights import LayerWeights, MoEWeights
 
@@ -89,7 +90,7 @@ class LayerScratch:
 
         attention = MLAScratch.allocate(
             tokens,
-            NUM_HEADS // world_size,
+            max_local_attention_heads(world_size, NUM_HEADS),
             blocks,
             mode,
             device,
@@ -188,6 +189,7 @@ class PreparedGlm54DecoderLayer:
         num_valid_tokens: torch.Tensor | None = None,
         reserve_sms: int = 0,
         steering: LayerSteeringV2 | None = None,
+        world_size: int,
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 decoder layer mode must be 'decode' or 'prefill', got {mode!r}")
@@ -240,8 +242,12 @@ class PreparedGlm54DecoderLayer:
             inv_freq=inv_freq,
         )
 
+        rows = int(scratch.residual.shape[0])
+        allow_fused_reduce = world_size != 6 or rows <= TP6_FUSED_REDUCE_MAX_ROWS
         self.fused_attention_reduce = (
-            steering is None and PreparedAllReduceRMSNorm.fits(runtime, scratch.attention.output)
+            allow_fused_reduce
+            and steering is None
+            and PreparedAllReduceRMSNorm.fits(runtime, scratch.attention.output)
         )
         if self.fused_attention_reduce:
             self.attention_reduce: PreparedAllReduceRMSNorm | PreparedAllReduce = PreparedAllReduceRMSNorm(
@@ -280,8 +286,11 @@ class PreparedGlm54DecoderLayer:
                 prefill=mode == "prefill",
                 reserve_sms=reserve_sms,
                 num_valid_tokens=num_valid_tokens,
+                world_size=world_size,
             )
-            self.fused_mlp_reduce = PreparedAllReduceAdd.fits(runtime, scratch.mlp.routed)
+            self.fused_mlp_reduce = (
+                allow_fused_reduce and PreparedAllReduceAdd.fits(runtime, scratch.mlp.routed)
+            )
             if self.fused_mlp_reduce:
                 self.mlp_reduce: PreparedAllReduceAdd | PreparedAllReduce = PreparedAllReduceAdd(
                     scratch.mlp.routed,
@@ -323,7 +332,9 @@ class PreparedGlm54DecoderLayer:
                 workspace=workspace,
                 activation_mode=_dense_mlp_activation_mode(layer_weights.mlp),
             )
-            self.fused_mlp_reduce = PreparedAllReduceAdd.fits(runtime, scratch.mlp.output)
+            self.fused_mlp_reduce = (
+                allow_fused_reduce and PreparedAllReduceAdd.fits(runtime, scratch.mlp.output)
+            )
             if self.fused_mlp_reduce:
                 self.mlp_reduce = PreparedAllReduceAdd(
                     scratch.mlp.output,

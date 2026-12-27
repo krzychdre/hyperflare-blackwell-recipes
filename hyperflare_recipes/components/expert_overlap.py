@@ -2340,9 +2340,13 @@ class SharedExpertScheduleTuning:
                         f"{bucket[0].default_schedule!r} vs {entry.default_schedule!r}"
                     )
                 bucket.append(entry)
+        # Ranks rotate layers, so insertion order differs per rank; every rank must race groups in one order.
         return [
             (static_key, plan_sig, entries)
-            for (static_key, plan_sig), entries in groups.items()
+            for (static_key, plan_sig), entries in sorted(
+                groups.items(),
+                key=lambda item: (repr(item[0][0].to_geometry()), item[0][1]),
+            )
         ]
 
     def tune(

@@ -25,6 +25,7 @@ from ignition.preparation.tuning import declare, register_finalizer
 from .contract import INDEX_RECORD_BYTES, PAGE_RECORDS
 from .dcp import (
     GROUP_TOKENS,
+    PreparedGlm54DCPIndexReconstruct,
     PreparedGlm54DCPTopK,
     filter_global_to_local_physical,
     warmup_filter_global_to_local_physical,
@@ -469,30 +470,62 @@ class PreparedGlm54Indexer:
             ),
         )
 
-        page_table = scratch.page_table.expand(rows, -1) if mode == "prefill" else scratch.page_table
-        flat_cache = state.cache.view(state.cache.shape[0], -1)
+        self._dcp_recon_prefill = bool(
+            mode == "prefill"
+            and dcp is not None
+            and getattr(dcp, "kv_reconstruct", None) is not None
+            and getattr(dcp, "recon_buffer", None) is not None
+        )
+        self.dcp_index_recon: PreparedGlm54DCPIndexReconstruct | None = None
+        self._recon_identity_table: torch.Tensor | None = None
+        if self._dcp_recon_prefill:
+            assert dcp is not None
+            recon_blocks = logical_blocks * dcp.shards.world
+            raw_buf, planar_buf = dcp.index_recon_views(logical_blocks)
+            selector_cache = planar_buf
+            selector_table_width = recon_blocks
+            self._recon_identity_table = persistent_copy(
+                torch.arange(recon_blocks, dtype=torch.int32, device=device)
+            ).unsqueeze(0)
+            selector_page_table = self._recon_identity_table.expand(rows, -1)
+            output_space = "physical"
+            self.dcp_index_recon = PreparedGlm54DCPIndexReconstruct(
+                max_superpages=logical_blocks,
+                world_size=dcp.shards.world,
+                dcp=dcp,
+                session=session,
+                name=f"{name}.dcp_index_recon",
+                device=device,
+            )
+            score_buf = None
+            self._dcp_scores_scratch: torch.Tensor | None = None
+        else:
+            selector_cache = state.cache.view(state.cache.shape[0], -1)
+            selector_table_width = index_blocks
+            selector_page_table = scratch.page_table.expand(rows, -1) if mode == "prefill" else scratch.page_table
+            output_space = "logical" if dcp is not None else "physical"
+            score_buf = (
+                (
+                    scratch.scores
+                    if scratch.scores is not None
+                    else torch.zeros((rows, INDEX_TOPK), dtype=torch.float32, device=device)
+                )
+                if dcp is not None
+                else None
+            )
+            self._dcp_scores_scratch = score_buf
         self._sm103 = sm103.is_sm103(device)
         selector_cls = Sm103SparseIndexer if self._sm103 else PreparedSparseIndexer
         self._slices = tuple(
             (start, min(start + self.select_step, rows))
             for start in range(0, rows, self.select_step)
         )
-        score_buf = (
-            (
-                scratch.scores
-                if scratch.scores is not None
-                else torch.zeros((rows, INDEX_TOPK), dtype=torch.float32, device=device)
-            )
-            if dcp is not None
-            else None
-        )
-        self._dcp_scores_scratch: torch.Tensor | None = score_buf
         self.selectors = tuple(
             selector_cls(
                 scratch.query_fp8[start:end],
                 scratch.weights[start:end],
-                flat_cache,
-                page_table[start:end],
+                selector_cache,
+                selector_page_table[start:end],
                 scratch.cache_lengths[start:end],
                 None,
                 scratch.topk_indices[start:end],
@@ -502,10 +535,10 @@ class PreparedGlm54Indexer:
                     device=device,
                     num_q_heads=INDEX_NUM_HEADS,
                     max_q_rows=end - start,
-                    max_page_table_width=index_blocks,
+                    max_page_table_width=selector_table_width,
                     topk=INDEX_TOPK,
                     page_size=PAGE_RECORDS,
-                    output_index_space="logical" if dcp is not None else "physical",
+                    output_index_space=output_space,
                     mode=mode,
                 ),
                 session=session,
@@ -516,7 +549,7 @@ class PreparedGlm54Indexer:
             for start, end in self._slices
         )
         self.dcp_topk: PreparedGlm54DCPTopK | None = None
-        if dcp is not None:
+        if dcp is not None and not self._dcp_recon_prefill:
             self.dcp_topk = PreparedGlm54DCPTopK(
                 rows,
                 INDEX_TOPK,
@@ -581,6 +614,8 @@ class PreparedGlm54Indexer:
                 f"replacement index cache must be uint8 [blocks, {PAGE_RECORDS}, {INDEX_RECORD_BYTES}]"
             )
         self.cache = resolved
+        if self._dcp_recon_prefill:
+            return
         flat_cache = resolved.view(resolved.shape[0], -1)
         for selector in self.selectors:
             selector.rebind_cache(flat_cache)
@@ -648,7 +683,7 @@ class PreparedGlm54Indexer:
         device = source.device
         pos_ids = self._position_ids(metadata)
         inv_freq = self.inv_freq if self.apply_mrope else None
-        if self.dcp is not None:
+        if self.dcp is not None and not self._dcp_recon_prefill:
             cache_lengths = self.dcp.shards.local_tokens(metadata.positions + 1)
         else:
             cache_lengths = (metadata.positions + 1).clamp_min(0).to(torch.int32)
@@ -682,6 +717,33 @@ class PreparedGlm54Indexer:
                 inv_freq=inv_freq,
                 plan=self.query_plan,
             )
+            if self._dcp_recon_prefill:
+                assert self.dcp is not None and self.dcp_index_recon is not None and self._recon_identity_table is not None
+                raw_buf, planar_buf = self.dcp.index_recon_views(self.logical_blocks)
+                recon_cache = self.dcp_index_recon.reconstruct_full(
+                    self.cache,
+                    metadata.block_table[:1],
+                    metadata.positions,
+                    raw_buf,
+                    planar_buf,
+                    dependencies=(k_proj,),
+                )
+                page_table = self._recon_identity_table.expand(rows, -1)
+                chunks = []
+                for selector, (start, end) in zip(self.selectors, self._slices, strict=True):
+                    selected = selector(
+                        q_fp8[start:end],
+                        scaled_weights[start:end],
+                        page_table[start:end],
+                        cache_lengths[start:end],
+                        None,
+                        cache=recon_cache,
+                    )
+                    if self._sm103:
+                        selected = _logical_to_physical_slots(selected, page_table[start:end])
+                    chunks.append(selected)
+                topk_indices = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+                return (topk_indices, selected_lengths), None
             page_table = self._build_page_table(metadata, rows)
             flat_cache = self.cache.view(self.cache.shape[0], -1)
             if self.dcp is not None:
@@ -753,6 +815,23 @@ class PreparedGlm54Indexer:
         )
         s.cache_lengths.copy_(cache_lengths)
         s.selected_lengths.copy_(selected_lengths)
+        if self._dcp_recon_prefill:
+            assert self.dcp is not None and self.dcp_index_recon is not None and self._recon_identity_table is not None
+            raw_buf, planar_buf = self.dcp.index_recon_views(self.logical_blocks)
+            self.dcp_index_recon.reconstruct_full(
+                self.cache,
+                metadata.block_table[:1],
+                metadata.positions,
+                raw_buf,
+                planar_buf,
+                dependencies=(k_proj,),
+            )
+            page_table = self._recon_identity_table.expand(rows, -1)
+            for selector, (start, end) in zip(self.selectors, self._slices, strict=True):
+                selected = selector()
+                if self._sm103:
+                    s.topk_indices[start:end].copy_(_logical_to_physical_slots(selected, page_table[start:end]))
+            return (s.topk_indices, s.selected_lengths), s
         if self.mode == "prefill":
             s.page_table.copy_(self._expand_block_table(metadata.block_table[:1]))
             page_table = s.page_table.expand(rows, -1)

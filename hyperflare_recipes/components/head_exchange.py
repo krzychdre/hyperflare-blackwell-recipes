@@ -158,6 +158,82 @@ import weakref as _weakref
 
 _OWNERS = _weakref.WeakValueDictionary()
 _HANDLES = _itertools.count(1)
+_FUSED_OWNERS = _weakref.WeakValueDictionary()
+_FUSED_HANDLES = _itertools.count(1)
+
+
+@torch.library.custom_op("flare::dcp3_var_q_gather", mutates_args=("output",))
+def _dcp3_var_q_gather_op(query: torch.Tensor, output: torch.Tensor, handle: int) -> None:
+    from hyperflare_recipes.components.collectives import _runtime_in_capture_context, enter_runtime_capture
+
+    owner = _FUSED_OWNERS[handle]
+    rt = owner.runtime
+    launcher = owner._get_fused_launcher()
+    def _run():
+        launcher(
+            query.data_ptr(),
+            output.data_ptr(),
+            rt._staging_ptrs,
+            rt._signal_ptrs,
+            rows=owner.rows,
+            shard_capacity=rt.shard_capacity,
+            blocks=rt.blocks,
+        )
+    if (
+        query.is_cuda
+        and torch.cuda.is_current_stream_capturing()
+        and callable(getattr(rt, "capture", None))
+        and not _runtime_in_capture_context(rt)
+    ):
+        with enter_runtime_capture(rt, stream=torch.cuda.current_stream(query.device)):
+            _run()
+    else:
+        _run()
+
+
+@_dcp3_var_q_gather_op.register_fake
+def _fake_dcp3_var_q_gather(query, output, handle):
+    pass
+
+
+@torch.library.custom_op("flare::dcp3_var_lse_rs", mutates_args=("output",))
+def _dcp3_var_lse_rs_op(
+    partial: torch.Tensor,
+    lse: torch.Tensor,
+    output: torch.Tensor,
+    handle: int,
+) -> None:
+    from hyperflare_recipes.components.collectives import _runtime_in_capture_context, enter_runtime_capture
+
+    owner = _FUSED_OWNERS[handle]
+    rt = owner.runtime
+    launcher = owner._get_fused_launcher()
+    def _run():
+        launcher(
+            partial.data_ptr(),
+            lse.data_ptr(),
+            output.data_ptr(),
+            rt._staging_ptrs,
+            rt._signal_ptrs,
+            rows=owner.rows,
+            shard_capacity=rt.shard_capacity,
+            blocks=rt.blocks,
+        )
+    if (
+        partial.is_cuda
+        and torch.cuda.is_current_stream_capturing()
+        and callable(getattr(rt, "capture", None))
+        and not _runtime_in_capture_context(rt)
+    ):
+        with enter_runtime_capture(rt, stream=torch.cuda.current_stream(partial.device)):
+            _run()
+    else:
+        _run()
+
+
+@_dcp3_var_lse_rs_op.register_fake
+def _fake_dcp3_var_lse_rs(partial, lse, output, handle):
+    pass
 
 
 @torch.library.custom_op("flare::pcie_lse_reduce_scatter", mutates_args=("output",))
@@ -466,7 +542,29 @@ class PreparedVariableHeadGather:
         self.device = query.device
         self._functional = False
 
+        self.runtime = runtime
+        self._fused_launcher = None
+        from hyperflare_recipes.components.collectives import _sm_p2p_all_gather
+
+        self._use_fused = bool(
+            query.is_cuda
+            and _sm_p2p_all_gather(runtime)
+            and int(runtime.world_size) == 3
+            and (dim * 2) % 16 == 0
+        )
         self.output: torch.Tensor | None = output
+        if self._use_fused:
+            self.send = None
+            self.received = None
+            self.gather = None
+            self._fused_handle = next(_FUSED_HANDLES)
+            _FUSED_OWNERS[self._fused_handle] = self
+            # Compile eagerly under session finalizer (and fallback before capture if session is None).
+            if session is not None:
+                register_finalizer(session, self._warmup_fused)
+            else:
+                self._warmup_fused()
+            return
         if staging is not None:
             send_buf, rec_buf = staging
             if my_heads == max_heads:
@@ -515,6 +613,25 @@ class PreparedVariableHeadGather:
         if session is not None and query.is_cuda:
             register_finalizer(session, self._warmup_triton)
 
+    def _get_fused_launcher(self):
+        if self._fused_launcher is None:
+            from ._sm_p2p_cute import get_compiled_dcp3_var_q_gather
+
+            with torch.cuda.device(self.device):
+                self._fused_launcher = get_compiled_dcp3_var_q_gather(
+                    rank=self.my_rank,
+                    head_widths=self.head_widths,
+                    dim=self.dim,
+                    threads=int(getattr(self.runtime, "threads", 256)),
+                    device_index=self.device.index or 0,
+                )
+        return self._fused_launcher
+
+    def _warmup_fused(self) -> None:
+        if self.device.type != "cuda":
+            return
+        self._get_fused_launcher()
+
     def _warmup_triton(self) -> None:
         if self.device.type != "cuda":
             return
@@ -551,11 +668,26 @@ class PreparedVariableHeadGather:
         self.output = None
         self.send = None
         self.received = None
-        self.gather.functional(session=session)
+        if self.gather is not None:
+            self.gather.functional(session=session)
         self._functional = True
         return self
 
     def __call__(self, query: torch.Tensor) -> torch.Tensor:
+        if self._use_fused:
+            q_c = query if query.is_contiguous() else query.contiguous()
+            output = (
+                torch.empty_strided(
+                    self.output_layout[0],
+                    self.output_layout[1],
+                    dtype=self.output_layout[2],
+                    device=q_c.device,
+                )
+                if self.output is None
+                else self.output
+            )
+            _dcp3_var_q_gather_op(q_c, output, self._fused_handle)
+            return output
         if self.my_heads == self.max_heads:
             send = query.contiguous()
         else:
@@ -660,7 +792,29 @@ class PreparedVariableLseReduceScatter:
         self._lse_offset_f32 = (self.max_pack_heads * dim) // 2
         self._functional = False
 
+        self.runtime = runtime
+        self._fused_launcher = None
+        from hyperflare_recipes.components.collectives import _sm_p2p_all_gather
+
+        self._use_fused = bool(
+            partial.is_cuda
+            and _sm_p2p_all_gather(runtime)
+            and int(runtime.world_size) == 3
+            and (dim * 2) % 16 == 0
+        )
         self.output: torch.Tensor | None = output
+        if self._use_fused:
+            self.send = None
+            self.received = None
+            self.gather = None
+            self._fused_handle = next(_FUSED_HANDLES)
+            _FUSED_OWNERS[self._fused_handle] = self
+            # Compile eagerly under session finalizer (and fallback before capture if session is None).
+            if session is not None:
+                register_finalizer(session, self._warmup_fused)
+            else:
+                self._warmup_fused()
+            return
         if staging is not None:
             send_buf, rec_buf = staging
             if (
@@ -694,6 +848,25 @@ class PreparedVariableLseReduceScatter:
         )
         if session is not None and partial.is_cuda:
             register_finalizer(session, self._warmup_triton)
+
+    def _get_fused_launcher(self):
+        if self._fused_launcher is None:
+            from ._sm_p2p_cute import get_compiled_dcp3_var_lse_rs
+
+            with torch.cuda.device(self.device):
+                self._fused_launcher = get_compiled_dcp3_var_lse_rs(
+                    rank=self.my_rank,
+                    head_widths=self.head_widths,
+                    dim=self.dim,
+                    threads=int(getattr(self.runtime, "threads", 256)),
+                    device_index=self.device.index or 0,
+                )
+        return self._fused_launcher
+
+    def _warmup_fused(self) -> None:
+        if self.device.type != "cuda":
+            return
+        self._get_fused_launcher()
 
     def _warmup_triton(self) -> None:
         if self.device.type != "cuda":
@@ -765,11 +938,27 @@ class PreparedVariableLseReduceScatter:
         self.output = None
         self.send = None
         self.received = None
-        self.gather.functional(session=session)
+        if self.gather is not None:
+            self.gather.functional(session=session)
         self._functional = True
         return self
 
     def __call__(self, partial: torch.Tensor, lse: torch.Tensor) -> torch.Tensor:
+        if self._use_fused:
+            p_c = partial if partial.is_contiguous() else partial.contiguous()
+            l_c = lse if lse.is_contiguous() else lse.contiguous()
+            output = (
+                torch.empty_strided(
+                    self.output_layout[0],
+                    self.output_layout[1],
+                    dtype=self.output_layout[2],
+                    device=p_c.device,
+                )
+                if self.output is None
+                else self.output
+            )
+            _dcp3_var_lse_rs_op(p_c, l_c, output, self._fused_handle)
+            return output
         ly = self._layout
         send = (
             torch.zeros((self.rows, self.width), dtype=torch.bfloat16, device=partial.device)

@@ -2889,14 +2889,93 @@ class PreparedAllGather:
         return output
 
 
+@torch.library.custom_op("flare::sm_p2p_row_major_all_gather", mutates_args=("output",))
+def _sm_p2p_row_major_all_gather_op(
+    source: torch.Tensor,
+    output: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    handle: int,
+) -> None:
+    del dependencies
+    owner = _OWNERS[handle]
+    rt = owner.runtime
+    launcher = owner._get_launcher(gated=False)
+    def _run():
+        launcher(
+            source.data_ptr(),
+            output.data_ptr(),
+            source.data_ptr(),  # unused when has_gate=False
+            rt._staging_ptrs,
+            rt._signal_ptrs,
+            rows=owner._rows,
+            row_bytes=owner._row_bytes,
+            shard_capacity=rt.shard_capacity,
+            blocks=rt.blocks,
+        )
+    if (
+        source.is_cuda
+        and torch.cuda.is_current_stream_capturing()
+        and callable(getattr(rt, "capture", None))
+        and not _runtime_in_capture_context(rt)
+    ):
+        with enter_runtime_capture(rt, stream=torch.cuda.current_stream(source.device)):
+            _run()
+    else:
+        _run()
+
+
+@_sm_p2p_row_major_all_gather_op.register_fake
+def _fake_sm_p2p_row_major_all_gather(source, output, dependencies, handle):
+    pass
+
+
+@torch.library.custom_op("flare::sm_p2p_row_major_all_gather_gated", mutates_args=("output",))
+def _sm_p2p_row_major_all_gather_gated_op(
+    source: torch.Tensor,
+    gate: torch.Tensor,
+    output: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    handle: int,
+) -> None:
+    del dependencies
+    owner = _OWNERS[handle]
+    rt = owner.runtime
+    launcher = owner._get_launcher(gated=True)
+    def _run():
+        launcher(
+            source.data_ptr(),
+            output.data_ptr(),
+            gate.data_ptr(),
+            rt._staging_ptrs,
+            rt._signal_ptrs,
+            rows=owner._rows,
+            row_bytes=owner._row_bytes,
+            shard_capacity=rt.shard_capacity,
+            blocks=rt.blocks,
+        )
+    if (
+        source.is_cuda
+        and torch.cuda.is_current_stream_capturing()
+        and callable(getattr(rt, "capture", None))
+        and not _runtime_in_capture_context(rt)
+    ):
+        with enter_runtime_capture(rt, stream=torch.cuda.current_stream(source.device)):
+            _run()
+    else:
+        _run()
+
+
+@_sm_p2p_row_major_all_gather_gated_op.register_fake
+def _fake_sm_p2p_row_major_all_gather_gated(source, gate, output, dependencies, handle):
+    pass
+
+
 class PreparedRowMajorSmP2PAllGather:
     """Gather contiguous 2D ``[rows, cols]`` shards into row-major ``[rows, world * cols]`` over SM-P2P.
 
-    ``PCIeSmP2PAllGather`` produces rank-major ``[world, rows, cols]`` output and does not
-    implement gated collectives. This adapter wraps ``PreparedAllGather`` over a rank-major
-    staging view and transposes into row-major ``[rows, world * cols]`` so vocabulary-parallel
-    sampling and logprob summary exchanges run unchanged on world sizes without ``DcpAllToAll``
-    (such as single-host TP6).
+    Uses a fused CuTe DSL kernel writing directly to row-major ``[rows, world * cols]``
+    (zero transpose copy kernel) and supporting device-side ``gate[0] == 0`` early exit
+    before the entry barrier when ``has_gate=True``.
     """
 
     def __init__(
@@ -2911,7 +2990,6 @@ class PreparedRowMajorSmP2PAllGather:
         dependencies=(),
         has_gate: bool = False,
     ):
-        del has_gate
         if not _sm_p2p_all_gather(runtime):
             raise ValueError("PreparedRowMajorSmP2PAllGather requires a PCIeSmP2PAllGather runtime")
         if (
@@ -2928,16 +3006,45 @@ class PreparedRowMajorSmP2PAllGather:
                 "row-major SM-P2P all-gather requires contiguous 2D source [rows, cols] "
                 "and matching output [rows, world * cols]"
             )
+        row_bytes = int(source.shape[1]) * int(source.element_size())
         self.runtime = runtime
         self.output = output
+        self.dependencies = list(dependencies)
         self.single = False
-        self.gated = False
         self.roce = False
         self.dma = False
         self.sm_p2p = True
         self._rows = int(source.shape[0])
         self._cols = int(source.shape[1])
+        self._row_bytes = row_bytes
         self._world = int(runtime.world_size)
+        self.device = source.device
+        self._use_fused_cute = bool(
+            source.is_cuda
+            and row_bytes > 0
+            and row_bytes % 16 == 0
+            and (self._rows * row_bytes) <= int(runtime.shard_capacity)
+        )
+        self.gated = bool(self._use_fused_cute and has_gate)
+        self._launcher_ungated = None
+        self._launcher_gated = None
+        self.plan = None
+        self._gather = None
+        if self._use_fused_cute:
+            from ignition.preparation.tuning import register_finalizer
+
+            self.handle = next(_HANDLES)
+            _OWNERS[self.handle] = self
+            if session is not None:
+                register_finalizer(session, self._warmup_launchers)
+            else:
+                self._warmup_launchers()
+            return
+        if source.is_cuda and has_gate:
+            raise ValueError(
+                f"gated row-major SM-P2P all-gather requires 16B-aligned row_bytes ({row_bytes}) "
+                f"within shard_capacity ({runtime.shard_capacity})"
+            )
         rank_major = torch.empty(
             (self._world, self._rows, self._cols),
             dtype=source.dtype,
@@ -2955,16 +3062,59 @@ class PreparedRowMajorSmP2PAllGather:
         )
         self.plan = self._gather.plan
 
+    def _get_launcher(self, *, gated: bool):
+        from ._sm_p2p_cute import get_compiled_row_major_sm_p2p_all_gather
+
+        cached = self._launcher_gated if gated else self._launcher_ungated
+        if cached is None:
+            with torch.cuda.device(self.device):
+                cached = get_compiled_row_major_sm_p2p_all_gather(
+                    world_size=self._world,
+                    rank=int(self.runtime.rank),
+                    has_gate=gated,
+                    threads=int(getattr(self.runtime, "threads", 256)),
+                    device_index=self.device.index or 0,
+                )
+            if gated:
+                self._launcher_gated = cached
+            else:
+                self._launcher_ungated = cached
+        return cached
+
+    def _warmup_launchers(self) -> None:
+        if self.device.type != "cuda":
+            return
+        self._get_launcher(gated=False)
+        if self.gated:
+            self._get_launcher(gated=True)
+
     def functional(self, *, session):
         """Allocate gathered outputs inside the traced forward."""
         if self.output is not None:
             self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
             self.output = None
-        self._gather.functional(session=session)
+        self.dependencies = []
+        if self._gather is not None:
+            self._gather.functional(session=session)
         return self
 
     def __call__(self, source, output=None, *, dependencies=(), gate=None):
-        del gate
+        if self._use_fused_cute:
+            src_c = source if source.is_contiguous() else source.contiguous()
+            dst = self.output if output is None else output
+            if dst is None:
+                dst = torch.empty_strided(
+                    self.output_layout[0],
+                    self.output_layout[1],
+                    dtype=self.output_layout[2],
+                    device=src_c.device,
+                )
+            deps = [*self.dependencies, *dependencies]
+            if self.gated and gate is not None:
+                _sm_p2p_row_major_all_gather_gated_op(src_c, gate, dst, deps, self.handle)
+            else:
+                _sm_p2p_row_major_all_gather_op(src_c, dst, deps, self.handle)
+            return dst
         gathered_rm = self._gather(source, dependencies=dependencies)
         row_major = gathered_rm.transpose(0, 1).reshape(self._rows, self._world * self._cols)
         dst = self.output if output is None else output
@@ -2975,6 +3125,8 @@ class PreparedRowMajorSmP2PAllGather:
 
     def run_eager(self, source, output=None):
         """Gather on the current stream from inside another eager operation."""
+        if self._use_fused_cute:
+            return self(source, output=output)
         gathered_rm = self._gather.run_eager(source)
         row_major = gathered_rm.transpose(0, 1).reshape(self._rows, self._world * self._cols)
         dst = self.output if output is None else output

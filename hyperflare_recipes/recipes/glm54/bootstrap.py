@@ -803,6 +803,7 @@ def prepare_rank(
                         device,
                         max_bytes=vocab_gather_rows * local_vocab * shard.world_size * 2,
                         ipc=ipc,
+                        block_limit=16,
                     )
                     if shard.world_size == 6
                     else create_all_gather_runtime(
@@ -820,12 +821,14 @@ def prepare_rank(
                             device,
                             max_bytes=sample_rows * shard.world_size * 32 * 4,
                             ipc=ipc,
+                            block_limit=8,
                         )
                         logprob_collective = create_sm_all_gather_runtime(
                             group,
                             device,
                             max_bytes=sample_rows * shard.world_size * 256 * 4,
                             ipc=ipc,
+                            block_limit=16,
                         )
                     else:
                         sampling_collective = create_all_gather_runtime(
@@ -875,6 +878,24 @@ def prepare_rank(
                         coordinator.register_group(tuple(sub_ranks), pg)
                 assert dcp_group is not None
                 dcp_ipc = None if core_storage is None else core_storage.peer_storage.for_group(dcp_group)
+                from b12x.comm.pcie.pcie_dcp_kv_reconstruct import PCIeDCPKVReconstruct
+                from .contract import LATENT_RECORD_BYTES
+
+                dcp_kv_reconstruct = PCIeDCPKVReconstruct.from_exchange_group(
+                    exchange_group=dcp_group,
+                    device=device,
+                    max_shard_bytes=8 << 20,
+                    ipc=dcp_ipc,
+                    stream_affine=False,
+                )
+                dcp_cleanup.append(dcp_kv_reconstruct)
+                # One shared reconstruction buffer (656 MiB @ 1M) reused across all layers & prefill graphs.
+                dcp_recon_buffer = torch.empty(
+                    (blocks * dcp_degree, PAGE_RECORDS, LATENT_RECORD_BYTES),
+                    dtype=torch.uint8,
+                    device=device,
+                )
+                # Decode-only DCP IPC slabs (prefill uses active-KV / active-index reconstruction).
                 dcp_topk_max_rows = min(config.token_capacity, max(decode_rows, DCP_TOPK_MAX_ROWS))
                 dcp_topk_2048 = PCIeDCPTopKOwnerExchange.from_exchange_group(
                     exchange_group=dcp_group,
@@ -895,7 +916,7 @@ def prepare_rank(
                     stream_affine=False,
                 )
                 dcp_cleanup.append(dcp_topk_allgather)
-                max_slice = min(config.token_capacity, DCP_SLICE_ROWS)
+                max_slice = min(config.token_capacity, max(decode_rows, DCP_SLICE_ROWS))
                 sub_widths = subgroup_head_widths(shard.world_size, 0, shard.rank, dcp_degree)
                 max_h = max(sub_widths)
                 max_pack_heads = sum(sub_widths) - min(sub_widths)
@@ -906,6 +927,7 @@ def prepare_rank(
                     device,
                     max_bytes=max(q_gather_bytes, lse_gather_bytes),
                     ipc=dcp_ipc,
+                    block_limit=16,
                     stream_affine=False,
                 )
                 dcp_cleanup.append(dcp_head_allgather)
@@ -923,6 +945,8 @@ def prepare_rank(
                     head_allgather=dcp_head_allgather,
                     coordinator=coordinator,
                     subgroup_closer=subgroup_closer,
+                    kv_reconstruct=dcp_kv_reconstruct,
+                    recon_buffer=dcp_recon_buffer,
                 )
             dcp_shards = None if dcp_context is None else dcp_context.shards
 
@@ -970,10 +994,16 @@ def prepare_rank(
                 tuning_payload["vocabulary_parallel_sampling"] = True
                 forward_namespace["vocabulary_parallel_sampling"] = True
             if dcp_degree > 1:
+                from .sharding import TP6_FUSED_REDUCE_MAX_ROWS
+
                 tuning_payload["dcp_degree"] = dcp_degree
+                tuning_payload["dcp_round3_recon"] = True
+                tuning_payload["tp6_fused_reduce_max_rows"] = TP6_FUSED_REDUCE_MAX_ROWS
                 forward_namespace["dcp_degree"] = dcp_degree
                 forward_namespace["dcp_slice_rows"] = DCP_SLICE_ROWS
                 forward_namespace["dcp_topk_max_rows"] = DCP_TOPK_MAX_ROWS
+                forward_namespace["dcp_round3_recon"] = True
+                forward_namespace["tp6_fused_reduce_max_rows"] = TP6_FUSED_REDUCE_MAX_ROWS
             tuning_identity = hashlib.sha256(
                 json.dumps(tuning_payload, sort_keys=True).encode()
             ).hexdigest()

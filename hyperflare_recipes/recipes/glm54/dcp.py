@@ -12,18 +12,42 @@ import torch
 import triton
 import triton.language as tl
 
+import itertools
+import weakref
+
+from hyperflare_recipes.components.collectives import (
+    _capture_accepts_stream,
+    _runtime_in_capture_context,
+    enter_runtime_capture,
+)
 from hyperflare_recipes.components.owner_topk import PreparedOwnerTopK
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.triton import warmup_triton
+from ignition.preparation.tuning import declare, register_finalizer
 
-from .contract import PAGE_RECORDS
+from .contract import INDEX_RECORD_BYTES, LATENT_RECORD_BYTES, PAGE_RECORDS
 from .sharding import align_dcp_context, layer_attention_head_widths
 
 GROUP_TOKENS: int = 4
 LOCAL_PAGE_RECORDS: int = PAGE_RECORDS
 SUPPORTED_DCP_DEGREES: tuple[int, ...] = (1, 3)
-DCP_SLICE_ROWS: int = 2048
-DCP_TOPK_MAX_ROWS: int = 2048
+# Prefill DCP=3 now uses active-KV / active-index reconstruction; these bounds size decode-only IPC slabs.
+DCP_SLICE_ROWS: int = 64
+DCP_TOPK_MAX_ROWS: int = 64
+
+# GLM-5.4 index page layout: 64 records/page, planar [64*128 B FP8 data | 64*4 B FP32 scales].
+_INDEX_DATA_BYTES_PER_REC: int = 128
+_INDEX_SCALE_BYTES_PER_REC: int = 4
+_INDEX_DATA_PAGE_BYTES: int = LOCAL_PAGE_RECORDS * _INDEX_DATA_BYTES_PER_REC  # 8192
+_INDEX_DATA_GROUP_BYTES: int = GROUP_TOKENS * _INDEX_DATA_BYTES_PER_REC        # 512
+_INDEX_SCALE_GROUP_BYTES: int = GROUP_TOKENS * _INDEX_SCALE_BYTES_PER_REC      # 16
+_INDEX_PAGE_BYTES: int = LOCAL_PAGE_RECORDS * INDEX_RECORD_BYTES               # 8448
+_INDEX_CYCLES_PER_SP: int = LOCAL_PAGE_RECORDS // GROUP_TOKENS                 # 16
+_LATENT_PAGE_BYTES: int = LOCAL_PAGE_RECORDS * LATENT_RECORD_BYTES             # 41984
+_LATENT_GROUP_BYTES: int = GROUP_TOKENS * LATENT_RECORD_BYTES                  # 2624
+
+_RECON_OWNERS: weakref.WeakValueDictionary[int, object] = weakref.WeakValueDictionary()
+_RECON_HANDLES = itertools.count(1)
 
 
 def subgroup_head_widths(
@@ -482,6 +506,415 @@ class ProcessGroupCloser:
                 pass
 
 
+# ---------------------------------------------------------------------------
+# Prefill DCP Active-KV & Active-Index Reconstruction (Zero-DMA SM-P2P)
+# ---------------------------------------------------------------------------
+
+
+@torch.library.custom_op("flare::glm54_dcp_kv_reconstruct", mutates_args=("dst",))
+def _glm54_dcp_kv_reconstruct_op(
+    cache: torch.Tensor,
+    page_table: torch.Tensor,
+    dst: torch.Tensor,
+    start_sp: torch.Tensor,
+    end_sp: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    handle: int,
+) -> None:
+    del dependencies
+    op = _RECON_OWNERS[handle]
+    cache_2d = cache.view(int(cache.shape[0]), -1) if cache.ndim == 3 else cache
+    dst_2d = dst.view(int(dst.shape[0]), -1) if dst.ndim == 3 else dst
+    capture = getattr(op.runtime, "capture", None)
+    kwargs = dict(
+        max_superpages=op.max_superpages,
+        local_page_bytes=op.local_page_bytes,
+        group_bytes=op.group_bytes,
+        planar_index=False,
+    )
+    if op.plan is not None:
+        kwargs["plan"] = op.plan
+    if (
+        cache_2d.is_cuda
+        and torch.cuda.is_current_stream_capturing()
+        and callable(capture)
+        and not _runtime_in_capture_context(op.runtime)
+    ):
+        with enter_runtime_capture(
+            op.runtime,
+            stream=torch.cuda.current_stream(cache_2d.device),
+            accepts_stream=op._accepts_stream,
+        ):
+            op.runtime.reconstruct(cache_2d, page_table, dst_2d, start_sp, end_sp, **kwargs)
+    else:
+        op.runtime.reconstruct(cache_2d, page_table, dst_2d, start_sp, end_sp, **kwargs)
+
+
+@_glm54_dcp_kv_reconstruct_op.register_fake
+def _glm54_dcp_kv_reconstruct_fake(
+    cache, page_table, dst, start_sp, end_sp, dependencies, handle
+):
+    pass
+
+
+def _compute_end_sp(
+    positions: torch.Tensor,
+    *,
+    page_tokens: int,
+    max_superpages: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    dev = positions.device
+    has_live = (positions >= 0).any()
+    max_pos = positions.clamp_min(0).to(torch.int64).amax()
+    end_sp = torch.where(
+        has_live,
+        (torch.div(max_pos, page_tokens, rounding_mode="trunc") + 1).clamp(0, max_superpages),
+        torch.zeros((), dtype=torch.int64, device=dev),
+    ).to(torch.int32).view(1)
+    start_sp = torch.zeros((1,), dtype=torch.int32, device=dev)
+    return start_sp, end_sp
+
+
+class PreparedGlm54DCPKVReconstruct:
+    """Dynamic SM-P2P active-KV reconstructor for GLM-5.4 ``DCP=3`` prefill.
+
+    Gathers only active superpages ``[0, end_sp)`` into a flat linear uint8 buffer
+    where global token index ``g`` maps directly to physical slot ``g``.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_superpages: int,
+        world_size: int = 3,
+        local_page_bytes: int = _LATENT_PAGE_BYTES,
+        group_bytes: int = _LATENT_GROUP_BYTES,
+        dcp: Glm54DCPContext,
+        session,
+        name: str,
+        device,
+    ) -> None:
+        from b12x.comm import pcie
+
+        self.max_superpages = int(max_superpages)
+        self.world_size = int(world_size)
+        self.page_tokens = LOCAL_PAGE_RECORDS * self.world_size
+        self.local_page_bytes = int(local_page_bytes)
+        self.group_bytes = int(group_bytes)
+        self.runtime = dcp.kv_reconstruct
+        if self.runtime is None:
+            raise ValueError("PreparedGlm54DCPKVReconstruct requires dcp.kv_reconstruct runtime")
+        if self.local_page_bytes % 16 != 0 or self.group_bytes % 16 != 0:
+            raise ValueError("DCP KV reconstruct byte sizes must be 16-byte aligned")
+        self.dst_shape = (self.max_superpages * self.world_size, self.local_page_bytes)
+        cap_fn = getattr(self.runtime, "capture", None)
+        self._accepts_stream = _capture_accepts_stream(cap_fn) if callable(cap_fn) else False
+        dev = torch.device(device)
+        buffers = _DeclarationBuffers(
+            dev,
+            examples=dcp.declaration_examples,
+            prefix=f"glm54_dcp_recon.{self.local_page_bytes}.{self.group_bytes}",
+        )
+        cache = buffers.zeros((1, self.local_page_bytes), torch.uint8)
+        pt = buffers.zeros((1, self.max_superpages), torch.int32)
+        import math
+
+        dst_bytes = math.prod(self.dst_shape)
+        if dcp.recon_buffer is not None and dcp.recon_buffer.numel() >= dst_bytes:
+            dst = dcp.recon_buffer.view(-1)[:dst_bytes].view(self.dst_shape)
+        else:
+            dst = buffers.zeros(self.dst_shape, torch.uint8)
+        start_sp = buffers.zeros((1,), torch.int32)
+        end_sp = buffers.zeros((1,), torch.int32)
+        call = dict(
+            cache=cache,
+            page_table=pt,
+            dst=dst,
+            start_sp=start_sp,
+            end_sp=end_sp,
+            max_superpages=self.max_superpages,
+            local_page_bytes=self.local_page_bytes,
+            group_bytes=self.group_bytes,
+            planar_index=False,
+        )
+        query = pcie.owner_query_from_runtime(
+            self.runtime, surface="DcpKvReconstruct.reconstruct", call=call
+        )
+        self.plan = pcie.owner_plan(query, runtime=self.runtime)
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=lambda state, c=call: pcie.owner_prepared_call(state, **c),
+                    collective=pcie.owner_collective(self.runtime, key=name),
+                ),
+            ),
+            coordinator=dcp.coordinator,
+        )
+        self.handle = next(_RECON_HANDLES)
+        _RECON_OWNERS[self.handle] = self
+
+    def reconstruct_full(
+        self,
+        cache: torch.Tensor,
+        page_table: torch.Tensor,
+        positions: torch.Tensor,
+        dst: torch.Tensor,
+        *,
+        dependencies: tuple[torch.Tensor, ...] = (),
+        end_sp: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reconstruct ``[0, end_sp)`` into linear ``dst`` and return ``(dst, end_sp)``."""
+        pt = page_table[:1] if int(page_table.shape[0]) > 1 else page_table
+        if positions.numel() == 0:
+            z = torch.zeros((1,), dtype=torch.int32, device=cache.device)
+            return dst, z if end_sp is None else end_sp
+        if end_sp is None:
+            start_t, end_t = _compute_end_sp(
+                positions, page_tokens=self.page_tokens, max_superpages=self.max_superpages
+            )
+        else:
+            start_t = torch.zeros((1,), dtype=torch.int32, device=cache.device)
+            end_t = end_sp
+        _glm54_dcp_kv_reconstruct_op(
+            cache,
+            pt,
+            dst,
+            start_t,
+            end_t,
+            [*dependencies, cache, pt, start_t, end_t],
+            self.handle,
+        )
+        return dst, end_t
+
+
+@triton.jit
+def _uninterleave_glm54_planar_index_kernel(
+    RawSrc,
+    PlanarDst,
+    EndSp,
+    WORLD: tl.constexpr,
+    CYCLES: tl.constexpr,
+    PAGE_U32: tl.constexpr,
+    DATA_PAGE_U32: tl.constexpr,
+    DATA_GRP_U32: tl.constexpr,
+    SCALE_GRP_U32: tl.constexpr,
+    DATA_BLOCK: tl.constexpr,
+    SCALE_BLOCK: tl.constexpr,
+):
+    """Un-interleave raw gathered [max_sp, world, 8448] planar index pages into linear [max_sp * world, 8448]."""
+    sp_pid = tl.program_id(0).to(tl.int64)
+    rank = tl.program_id(1).to(tl.int64)
+    gdim = tl.num_programs(0).to(tl.int64)
+    end_sp = tl.load(EndSp).to(tl.int64)
+
+    d_off = tl.arange(0, DATA_BLOCK)
+    s_off = tl.arange(0, SCALE_BLOCK)
+    d_mask = d_off < DATA_GRP_U32
+    s_mask = s_off < SCALE_GRP_U32
+
+    src_u32 = RawSrc.to(tl.pointer_type(tl.uint32))
+    dst_u32 = PlanarDst.to(tl.pointer_type(tl.uint32))
+
+    sp = sp_pid
+    while sp < end_sp:
+        src_page_base = (sp * WORLD + rank) * PAGE_U32
+        for cycle in tl.static_range(CYCLES):
+            global_grp = cycle * WORLD + rank
+            out_page = sp * WORLD + (global_grp // CYCLES)
+            out_cycle = global_grp % CYCLES
+            dst_page_base = out_page * PAGE_U32
+
+            d_vals = tl.load(src_u32 + src_page_base + cycle * DATA_GRP_U32 + d_off, mask=d_mask)
+            tl.store(dst_u32 + dst_page_base + out_cycle * DATA_GRP_U32 + d_off, d_vals, mask=d_mask)
+
+            s_vals = tl.load(
+                src_u32 + src_page_base + DATA_PAGE_U32 + cycle * SCALE_GRP_U32 + s_off,
+                mask=s_mask,
+            )
+            tl.store(
+                dst_u32 + dst_page_base + DATA_PAGE_U32 + out_cycle * SCALE_GRP_U32 + s_off,
+                s_vals,
+                mask=s_mask,
+            )
+        sp += gdim
+
+
+_WARMED_INDEX_UNINTERLEAVE: set[tuple[object, ...]] = set()
+
+
+def warmup_uninterleave_glm54_planar_index(device, world: int = 3) -> None:
+    """Pre-compile the planar index un-interleave kernel under FileLock before capture."""
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return
+    import os
+    from pathlib import Path
+    from filelock import FileLock
+
+    spec_key = (str(dev), int(world))
+    if spec_key in _WARMED_INDEX_UNINTERLEAVE:
+        return
+    raw = torch.empty((world, _INDEX_PAGE_BYTES), dtype=torch.uint8, device=dev)
+    planar = torch.empty((world, _INDEX_PAGE_BYTES), dtype=torch.uint8, device=dev)
+    end_sp = torch.zeros((1,), dtype=torch.int32, device=dev)
+    cache_root = Path(os.environ.get("TRITON_CACHE_DIR") or (Path.home() / ".triton" / "cache"))
+    cache_root.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_root / ".glm54_index_uninterleave_warmup.lock"
+    with FileLock(str(lock_path)), torch.cuda.device(dev):
+        warmup_triton(
+            _uninterleave_glm54_planar_index_kernel,
+            (raw, planar, end_sp),
+            (1, world),
+            WORLD=world,
+            CYCLES=_INDEX_CYCLES_PER_SP,
+            PAGE_U32=_INDEX_PAGE_BYTES // 4,
+            DATA_PAGE_U32=_INDEX_DATA_PAGE_BYTES // 4,
+            DATA_GRP_U32=_INDEX_DATA_GROUP_BYTES // 4,
+            SCALE_GRP_U32=_INDEX_SCALE_GROUP_BYTES // 4,
+            DATA_BLOCK=_INDEX_DATA_GROUP_BYTES // 4,
+            SCALE_BLOCK=max(32, triton.next_power_of_2(_INDEX_SCALE_GROUP_BYTES // 4)),
+            num_warps=4,
+        )
+    _WARMED_INDEX_UNINTERLEAVE.add(spec_key)
+
+
+@torch.library.custom_op("flare::glm54_uninterleave_planar_index", mutates_args=("planar_dst",))
+def _glm54_uninterleave_planar_index_op(
+    raw_src: torch.Tensor,
+    planar_dst: torch.Tensor,
+    end_sp: torch.Tensor,
+    world: int,
+    max_superpages: int,
+) -> None:
+    grid_sp = min(int(max_superpages), 256)
+    with torch.cuda.device(raw_src.device):
+        _uninterleave_glm54_planar_index_kernel[(grid_sp, int(world))](
+            raw_src,
+            planar_dst,
+            end_sp,
+            WORLD=int(world),
+            CYCLES=_INDEX_CYCLES_PER_SP,
+            PAGE_U32=_INDEX_PAGE_BYTES // 4,
+            DATA_PAGE_U32=_INDEX_DATA_PAGE_BYTES // 4,
+            DATA_GRP_U32=_INDEX_DATA_GROUP_BYTES // 4,
+            SCALE_GRP_U32=_INDEX_SCALE_GROUP_BYTES // 4,
+            DATA_BLOCK=_INDEX_DATA_GROUP_BYTES // 4,
+            SCALE_BLOCK=max(32, triton.next_power_of_2(_INDEX_SCALE_GROUP_BYTES // 4)),
+            num_warps=4,
+        )
+
+
+@_glm54_uninterleave_planar_index_op.register_fake
+def _glm54_uninterleave_planar_index_fake(raw_src, planar_dst, end_sp, world, max_superpages):
+    pass
+
+
+def uninterleave_glm54_planar_index_reference(
+    raw_pages: torch.Tensor,
+    *,
+    world: int = 3,
+    active_superpages: int | None = None,
+) -> torch.Tensor:
+    """Pure-PyTorch reference matching ``_uninterleave_glm54_planar_index_kernel`` bit-for-bit."""
+    total_pages = int(raw_pages.shape[0])
+    if total_pages % world != 0 or int(raw_pages.shape[1]) != _INDEX_PAGE_BYTES:
+        raise ValueError(
+            f"raw_pages must have shape (max_sp * {world}, {_INDEX_PAGE_BYTES}), got {tuple(raw_pages.shape)}"
+        )
+    max_sp = total_pages // world
+    limit = max_sp if active_superpages is None else min(max_sp, int(active_superpages))
+    raw_3d = raw_pages.view(max_sp, world, _INDEX_PAGE_BYTES)
+    dst = torch.zeros((total_pages, _INDEX_PAGE_BYTES), dtype=torch.uint8, device=raw_pages.device)
+    for sp in range(limit):
+        for r in range(world):
+            src_page = raw_3d[sp, r]
+            for cycle in range(_INDEX_CYCLES_PER_SP):
+                global_grp = cycle * world + r
+                out_page = sp * world + (global_grp // _INDEX_CYCLES_PER_SP)
+                out_cycle = global_grp % _INDEX_CYCLES_PER_SP
+                d0 = cycle * _INDEX_DATA_GROUP_BYTES
+                dd0 = out_cycle * _INDEX_DATA_GROUP_BYTES
+                dst[out_page, dd0 : dd0 + _INDEX_DATA_GROUP_BYTES].copy_(
+                    src_page[d0 : d0 + _INDEX_DATA_GROUP_BYTES]
+                )
+                s0 = _INDEX_DATA_PAGE_BYTES + cycle * _INDEX_SCALE_GROUP_BYTES
+                ds0 = _INDEX_DATA_PAGE_BYTES + out_cycle * _INDEX_SCALE_GROUP_BYTES
+                dst[out_page, ds0 : ds0 + _INDEX_SCALE_GROUP_BYTES].copy_(
+                    src_page[s0 : s0 + _INDEX_SCALE_GROUP_BYTES]
+                )
+    return dst
+
+
+class PreparedGlm54DCPIndexReconstruct:
+    """Gather raw GLM-5.4 planar index pages over SM-P2P and un-interleave into linear pages."""
+
+    def __init__(
+        self,
+        *,
+        max_superpages: int,
+        world_size: int = 3,
+        dcp: Glm54DCPContext,
+        session,
+        name: str,
+        device,
+    ) -> None:
+        self.max_superpages = int(max_superpages)
+        self.world_size = int(world_size)
+        self.gather = PreparedGlm54DCPKVReconstruct(
+            max_superpages=self.max_superpages,
+            world_size=self.world_size,
+            local_page_bytes=_INDEX_PAGE_BYTES,
+            group_bytes=_INDEX_PAGE_BYTES,
+            dcp=dcp,
+            session=session,
+            name=name,
+            device=device,
+        )
+        dev = torch.device(device)
+        if dev.type == "cuda":
+            register_finalizer(
+                session,
+                lambda d=dev, w=self.world_size: warmup_uninterleave_glm54_planar_index(d, w),
+            )
+
+    def reconstruct_full(
+        self,
+        cache: torch.Tensor,
+        page_table: torch.Tensor,
+        positions: torch.Tensor,
+        raw_dst: torch.Tensor,
+        planar_dst: torch.Tensor,
+        *,
+        dependencies: tuple[torch.Tensor, ...] = (),
+    ) -> torch.Tensor:
+        raw_2d, end_sp = self.gather.reconstruct_full(
+            cache,
+            page_table,
+            positions,
+            raw_dst,
+            dependencies=dependencies,
+        )
+        planar_2d = planar_dst.view(int(planar_dst.shape[0]), -1) if planar_dst.ndim == 3 else planar_dst
+        if raw_2d.is_cuda:
+            _glm54_uninterleave_planar_index_op(
+                raw_2d,
+                planar_2d,
+                end_sp,
+                self.world_size,
+                self.max_superpages,
+            )
+        else:
+            active = int(end_sp.item()) if end_sp.numel() > 0 else 0
+            planar_2d.copy_(
+                uninterleave_glm54_planar_index_reference(
+                    raw_2d, world=self.world_size, active_superpages=active
+                )
+            )
+        return planar_2d
+
+
 @dataclass(frozen=True)
 class Glm54DCPContext:
     """Per-rank DCP=3 subgroup runtime bundle for GLM-5.4 Zero-Pad TP6."""
@@ -493,9 +926,40 @@ class Glm54DCPContext:
     head_allgather: object
     coordinator: object
     subgroup_closer: ProcessGroupCloser | None = None
+    kv_reconstruct: object | None = None
+    recon_buffer: torch.Tensor | None = None
     declaration_examples: dict[tuple[object, ...], torch.Tensor] = field(
         default_factory=dict, compare=False, repr=False
     )
+
+    def latent_recon_view(self, max_superpages: int) -> torch.Tensor:
+        """Return contiguous ``[max_sp * degree, 64, 656]`` uint8 view into shared ``recon_buffer``."""
+        if self.recon_buffer is None:
+            raise ValueError("Glm54DCPContext.recon_buffer is not allocated")
+        pages = int(max_superpages) * self.shards.world
+        need = pages * _LATENT_PAGE_BYTES
+        flat = self.recon_buffer.view(-1)
+        if need > flat.numel():
+            raise ValueError(
+                f"recon_buffer ({flat.numel()} B) too small for {max_superpages} latent superpages ({need} B)"
+            )
+        return flat[:need].view(pages, LOCAL_PAGE_RECORDS, LATENT_RECORD_BYTES)
+
+    def index_recon_views(self, max_superpages: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return two disjoint ``[max_sp * degree, 8448]`` uint8 views (raw, planar) in ``recon_buffer``."""
+        if self.recon_buffer is None:
+            raise ValueError("Glm54DCPContext.recon_buffer is not allocated")
+        pages = int(max_superpages) * self.shards.world
+        need = pages * _INDEX_PAGE_BYTES
+        flat = self.recon_buffer.view(-1)
+        if 2 * need > flat.numel():
+            raise ValueError(
+                f"recon_buffer ({flat.numel()} B) too small for raw+planar index ({2 * need} B)"
+            )
+        return (
+            flat[:need].view(pages, _INDEX_PAGE_BYTES),
+            flat[need : 2 * need].view(pages, _INDEX_PAGE_BYTES),
+        )
 
     def shared_declaration_tensor(
         self,
@@ -547,11 +1011,16 @@ class Glm54DCPContext:
         ``PCIeDCPTopKOwnerExchange`` (``topk_2048``) requires a per-plan ``capture(plan=...)``
         context managed internally rather than a runtime-wide capture scope.
         """
-        return (self.topk_allgather, self.head_allgather)
+        items: list[object] = [self.topk_allgather, self.head_allgather]
+        if self.kv_reconstruct is not None:
+            items.append(self.kv_reconstruct)
+        return tuple(items)
 
     def close_resources(self) -> tuple[object, ...]:
         """Close subgroup collectives before destroying the underlying ProcessGroup."""
         items: list[object] = [self.topk_2048, self.topk_allgather, self.head_allgather]
+        if self.kv_reconstruct is not None:
+            items.append(self.kv_reconstruct)
         if self.subgroup_closer is not None:
             items.append(self.subgroup_closer)
         return tuple(items)
@@ -564,11 +1033,15 @@ __all__ = [
     "GROUP_TOKENS",
     "Glm54DCPContext",
     "LOCAL_PAGE_RECORDS",
+    "PreparedGlm54DCPIndexReconstruct",
+    "PreparedGlm54DCPKVReconstruct",
     "PreparedGlm54DCPTopK",
     "ProcessGroupCloser",
     "SUPPORTED_DCP_DEGREES",
     "align_dcp_context",
     "filter_global_to_local_physical",
     "subgroup_head_widths",
+    "uninterleave_glm54_planar_index_reference",
     "warmup_filter_global_to_local_physical",
+    "warmup_uninterleave_glm54_planar_index",
 ]

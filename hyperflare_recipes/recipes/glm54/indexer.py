@@ -668,8 +668,10 @@ class PreparedGlm54Indexer:
         query_residual: torch.Tensor,
         metadata: IndexMetadata,
         scratch: IndexScratch | None = None,
+        *,
+        prev_end_sp: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        result, _ = self.forward(source, query_residual, metadata, scratch)
+        result, _ = self.forward(source, query_residual, metadata, scratch, prev_end_sp=prev_end_sp)
         return result
 
     def forward(
@@ -678,6 +680,8 @@ class PreparedGlm54Indexer:
         query_residual: torch.Tensor,
         metadata: IndexMetadata,
         scratch: IndexScratch | None = None,
+        *,
+        prev_end_sp: torch.Tensor | None = None,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], IndexScratch | None]:
         rows = int(source.shape[0])
         device = source.device
@@ -727,6 +731,7 @@ class PreparedGlm54Indexer:
                     raw_buf,
                     planar_buf,
                     dependencies=(k_proj,),
+                    prev_end_sp=prev_end_sp,
                 )
                 page_table = self._recon_identity_table.expand(rows, -1)
                 chunks = []
@@ -825,6 +830,7 @@ class PreparedGlm54Indexer:
                 raw_buf,
                 planar_buf,
                 dependencies=(k_proj,),
+                prev_end_sp=prev_end_sp,
             )
             page_table = self._recon_identity_table.expand(rows, -1)
             for selector, (start, end) in zip(self.selectors, self._slices, strict=True):

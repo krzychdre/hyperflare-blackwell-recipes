@@ -1230,6 +1230,9 @@ class PreparedGlm54MLA:
         reuse_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
         extra_cache: torch.Tensor | None = None,
         extra_slots: torch.Tensor | None = None,
+        prev_end_sp: torch.Tensor | None = None,
+        end_sp_override: torch.Tensor | None = None,
+        skip_kv_recon: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return self.forward(
             source,
@@ -1241,6 +1244,9 @@ class PreparedGlm54MLA:
             reuse_topk=reuse_topk,
             extra_cache=extra_cache,
             extra_slots=extra_slots,
+            prev_end_sp=prev_end_sp,
+            end_sp_override=end_sp_override,
+            skip_kv_recon=skip_kv_recon,
         )
 
     def forward(
@@ -1255,6 +1261,9 @@ class PreparedGlm54MLA:
         reuse_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
         extra_cache: torch.Tensor | None = None,
         extra_slots: torch.Tensor | None = None,
+        prev_end_sp: torch.Tensor | None = None,
+        end_sp_override: torch.Tensor | None = None,
+        skip_kv_recon: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.cache_only:
             raise RuntimeError("cache_only PreparedGlm54MLA only supports absorb()")
@@ -1332,7 +1341,9 @@ class PreparedGlm54MLA:
                 else:
                     swa_indices, swa_lengths = swa_selected_indices, swa_selected_lengths
             elif self.indexer is not None and reuse_topk is None:
-                topk_indices, selected_lengths = self.indexer(source, query_residual, metadata)
+                topk_indices, selected_lengths = self.indexer(
+                    source, query_residual, metadata, prev_end_sp=prev_end_sp
+                )
                 swa_indices = swa_lengths = None
             else:
                 if prev_topk_indices is None or prev_selected_lengths is None:
@@ -1351,13 +1362,16 @@ class PreparedGlm54MLA:
             if self._dcp_recon_prefill:
                 assert self.dcp is not None and self.dcp_kv_recon is not None
                 recon_view = self.dcp.latent_recon_view(self._recon_max_superpages)
-                self.dcp_kv_recon.reconstruct_full(
-                    self.cache,
-                    metadata.block_table[:1],
-                    metadata.positions,
-                    recon_view,
-                    dependencies=(topk_indices, selected_lengths),
-                )
+                if not skip_kv_recon:
+                    _, self._last_end_sp = self.dcp_kv_recon.reconstruct_full(
+                        self.cache,
+                        metadata.block_table[:1],
+                        metadata.positions,
+                        recon_view,
+                        dependencies=(topk_indices, selected_lengths),
+                        end_sp=end_sp_override,
+                        prev_end_sp=prev_end_sp,
+                    )
                 attn_cache = recon_view
             else:
                 attn_cache = self.cache

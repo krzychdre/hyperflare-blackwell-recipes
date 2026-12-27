@@ -15,7 +15,12 @@ import triton.language as tl
 from b12x.attention._shared.mrope import compute_inv_freq
 from flashinfer.triton.norm import rms_norm
 
-from hyperflare_recipes.components.collectives import order_barrier
+from hyperflare_recipes.components.collectives import (
+    ConcurrentAllReduce,
+    PreparedAllReduce,
+    _collective_reserve_sms,
+    order_barrier,
+)
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.loop_gate import PreparedLoopDampGate
 from hyperflare_recipes.components.mlp import MLPScratch
@@ -27,6 +32,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import warmup_triton
 
 from .contract import LATENT_RECORD_BYTES, LOOP_SWA_WINDOW, PAGE_RECORDS, VOCABULARY
+from .dcp import _compute_sp_bounds
 from .decoder import DEFAULT_DENSE_INTERMEDIATE_SIZE, LayerScratch, PreparedGlm54DecoderLayer
 from .indexer import IndexMetadata
 from .mla import HIDDEN_SIZE, NUM_HEADS, QK_ROPE_HEAD_DIM, MLAScratch, _projection_activation_mode
@@ -43,6 +49,97 @@ _SWA_STAGE_LAUNCH_OPTIONS: dict[str, int] = {
     "num_ctas": 1,
     "num_stages": 2,
 }
+
+
+def _non_none(*items):
+    return tuple(x for x in items if x is not None)
+
+
+def _glm54_attention_plans(attn) -> tuple:
+    """Collect all prepared Plans inside a PreparedGlm54MLA for ScratchArena.register_parallel."""
+    plans = []
+    for proj in attn.projections.values():
+        plans.append(getattr(proj, "plan", None))
+        plans.append(getattr(proj, "quantizer_plan", None))
+    plans.extend(
+        (
+            getattr(attn.query_absorption, "plan", None),
+            getattr(attn.value_expansion, "plan", None),
+            getattr(attn, "mrope_plan", None),
+            getattr(attn.writer, "plan", None),
+            getattr(attn.attention, "plan", None),
+            getattr(attn.dcp_kv_recon, "plan", None),
+        )
+    )
+    if attn.indexer is not None:
+        idx = attn.indexer
+        for p in (idx.key_projection, idx.query_projection, idx.weight_projection):
+            plans.append(getattr(p, "plan", None))
+            plans.append(getattr(p, "quantizer_plan", None))
+        plans.extend(
+            (
+                idx.key_plan,
+                idx.query_plan,
+                getattr(getattr(idx.dcp_index_recon, "gather", None), "plan", None),
+            )
+        )
+        plans.extend(getattr(sel, "plan", None) for sel in idx.selectors)
+    return _non_none(*plans)
+
+
+def _glm54_mlp_plans(mlp) -> tuple:
+    """Collect all prepared Plans inside a PreparedGlm54Moe or PreparedMLP."""
+    if hasattr(mlp, "experts"):
+        return _non_none(
+            getattr(mlp.router_projection, "plan", None),
+            getattr(mlp.routing, "plan", None),
+            getattr(mlp.experts, "plan", None),
+            *_glm54_mlp_plans(mlp.shared),
+        )
+    return _non_none(
+        getattr(mlp.up_projection, "plan", None),
+        getattr(mlp.up_projection, "quantizer_plan", None),
+        getattr(mlp, "activation_plan", None),
+        getattr(mlp.down_projection, "plan", None),
+        getattr(mlp.down_projection, "quantizer_plan", None),
+    )
+
+
+def _slice_prefill_index_metadata(
+    indexed: IndexMetadata,
+    start: int,
+    end: int,
+    half_capacity: int,
+) -> IndexMetadata:
+    """Slice prefill IndexMetadata into a contiguous half-chunk microbatch.
+
+    ``mrope_positions`` has shape ``[3, T]``, so ``[:, start:end]`` MUST call
+    ``.contiguous()`` to preserve stride ``(H, 1)`` for 3D-MRoPE kernels.
+    """
+    if start == 0:
+        half_num_tokens = indexed.num_tokens.clamp(min=0, max=half_capacity)
+    else:
+        half_num_tokens = (indexed.num_tokens - start).clamp(min=0, max=half_capacity)
+    qsl_dtype = indexed.query_start_loc.dtype
+    half_qsl = torch.cat(
+        (indexed.query_start_loc[:1], half_num_tokens.to(qsl_dtype).view(1)),
+        dim=0,
+    )
+    return IndexMetadata(
+        positions=indexed.positions[start:end],
+        mrope_positions=indexed.mrope_positions[:, start:end].contiguous(),
+        token_slots=indexed.token_slots[start:end],
+        swa_token_slots=(
+            None if indexed.swa_token_slots is None else indexed.swa_token_slots[start:end]
+        ),
+        requests=indexed.requests[start:end],
+        state_slots=indexed.state_slots,
+        query_start_loc=half_qsl,
+        block_table=indexed.block_table,
+        swa_block_table=indexed.swa_block_table,
+        num_tokens=half_num_tokens,
+        num_seqs=indexed.num_seqs,
+    )
 
 
 def _resolve_text_config(config: Glm54Config | Glm54TextConfig) -> Glm54TextConfig:
@@ -1140,21 +1237,65 @@ class PreparedGlm54Stack:
         )
 
         steering_layers = getattr(getattr(weights, "steering", None), "layers", None)
+        self._dcp_recon_prefill = bool(
+            dcp is not None and getattr(dcp, "kv_reconstruct", None) is not None and mode == "prefill"
+        )
+        self._logical_blocks = int(metadata.indexed.block_table.shape[1])
+        self.pipelined_prefill = bool(
+            mode == "prefill"
+            and self.tokens >= 2048
+            and self.tokens % 2 == 0
+            and runtime is not None
+            and workspace is not None
+            and getattr(workspace, "overlap", False)
+            and steering_layers is None
+        )
+        self.half_tokens = self.tokens // 2 if self.pipelined_prefill else self.tokens
+        self.pipelined_reductions: list[
+            tuple[ConcurrentAllReduce, ConcurrentAllReduce, ConcurrentAllReduce, ConcurrentAllReduce]
+        ] = []
+
+        if self.pipelined_prefill:
+            moe_reserve_sms = _collective_reserve_sms(runtime)
+            layer_scratch_src = DecoderScratch.allocate(
+                self.half_tokens,
+                self._logical_blocks,
+                "prefill",
+                self.device,
+                shard=weights.shard,
+                sample_rows=1,
+                page_tokens=page_tokens,
+                vocab_size=text.vocab_size,
+                dense_intermediate_size=text.intermediate_size,
+                loop_swa_window=self.loop_swa_window,
+                dcp_degree=dcp_degree,
+                empty=True,
+            )
+            layer_indexed = _slice_prefill_index_metadata(
+                metadata.indexed, 0, self.half_tokens, self.half_tokens
+            )
+        else:
+            moe_reserve_sms = 0
+            layer_scratch_src = scratch
+            layer_indexed = metadata.indexed
+
         self.layers: list[PreparedGlm54DecoderLayer] = []
         self.cycle1_layers: list[PreparedGlm54DecoderLayer] = []
+        cycle1_by_phys: dict[int, PreparedGlm54DecoderLayer] = {}
 
         for index, (module, layer_weights, layer_state) in enumerate(
             zip(language.layers, weights.layers, state.layers, strict=True)
         ):
             sparse = isinstance(layer_weights.mlp, MoEWeights)
             layer_steering = None if steering_layers is None else steering_layers.get(index)
+            l_scratch = layer_scratch_src.layer(sparse=sparse)
             layer = PreparedGlm54DecoderLayer(
                 module,
                 layer_weights,
-                scratch.embedding if index == 0 else scratch.residual,
-                scratch.layer(sparse=sparse),
+                layer_scratch_src.embedding if index == 0 else layer_scratch_src.residual,
+                l_scratch,
                 layer_state,
-                metadata.indexed,
+                layer_indexed,
                 mode=mode,
                 runtime=runtime,
                 coordinator=coordinator,
@@ -1166,7 +1307,8 @@ class PreparedGlm54Stack:
                 dual_bank=False,
                 position_axes=position_axes,
                 inv_freq=self.inv_freq,
-                num_valid_tokens=metadata.indexed.num_tokens,
+                num_valid_tokens=layer_indexed.num_tokens,
+                reserve_sms=moe_reserve_sms,
                 steering=layer_steering,
                 world_size=weights.shard.world_size,
                 dcp=dcp,
@@ -1178,14 +1320,67 @@ class PreparedGlm54Stack:
                     session=session,
                     name=f"{name}.layer{index}.cycle1",
                     workspace=workspace,
-                    scratch=scratch.layer(sparse=sparse),
-                    metadata=metadata.indexed,
+                    scratch=layer_scratch_src.layer(sparse=sparse),
+                    metadata=layer_indexed,
                     swa_slot_builder=self.swa_slot_builder,
                     max_cache_pages=max_cache_pages,
                 )
                 self.cycle1_layers.append(cycle1)
+                cycle1_by_phys[index] = cycle1
             if progress is not None:
                 progress(f"declared {mode} layer {index + 1}/{num_layers}")
+
+        if self.pipelined_prefill:
+            assert runtime is not None and workspace is not None
+            for index, layer in enumerate(self.layers):
+                l_scratch = layer_scratch_src.layer(sparse=layer.is_moe)
+                att_reduce_a = layer.attention_reduce
+                att_reduce_b = PreparedAllReduce(
+                    l_scratch.attention.output,
+                    l_scratch.attention_output,
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=f"{name}.layer{index}.attention_reduce.b",
+                )
+                mlp_reduce_a = layer.mlp_reduce
+                mlp_src_b = l_scratch.mlp.routed if layer.is_moe else l_scratch.mlp.output
+                mlp_reduce_b = PreparedAllReduce(
+                    mlp_src_b,
+                    l_scratch.mlp_output,
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=f"{name}.layer{index}.mlp_reduce.b",
+                )
+                attn_plans = list(_glm54_attention_plans(layer.attention))
+                if index in cycle1_by_phys:
+                    attn_plans.extend(_glm54_attention_plans(cycle1_by_phys[index].attention))
+                mlp_plans = list(_glm54_mlp_plans(layer.mlp))
+                next_attn_plans: list = []
+                if index + 1 < len(self.layers):
+                    next_attn_plans.extend(_glm54_attention_plans(self.layers[index + 1].attention))
+                if self.loop_start <= index < self.loop_end - 1 and (index + 1) in cycle1_by_phys:
+                    next_attn_plans.extend(_glm54_attention_plans(cycle1_by_phys[index + 1].attention))
+                if not next_attn_plans:
+                    next_attn_plans = list(attn_plans)
+                if not attn_plans:
+                    attn_plans = list(mlp_plans)
+                if not mlp_plans:
+                    mlp_plans = list(attn_plans)
+                cr_attn_a = ConcurrentAllReduce(
+                    att_reduce_a, workspace=workspace, session=session, parallel_plans=attn_plans
+                )
+                cr_attn_b = ConcurrentAllReduce(
+                    att_reduce_b, workspace=workspace, session=session, parallel_plans=mlp_plans
+                )
+                cr_mlp_a = ConcurrentAllReduce(
+                    mlp_reduce_a, workspace=workspace, session=session, parallel_plans=mlp_plans
+                )
+                cr_mlp_b = ConcurrentAllReduce(
+                    mlp_reduce_b, workspace=workspace, session=session, parallel_plans=next_attn_plans
+                )
+                self.pipelined_reductions.append((cr_attn_a, cr_attn_b, cr_mlp_a, cr_mlp_b))
 
         self.lm_head = (
             PreparedVocabularyProjection(
@@ -1222,6 +1417,11 @@ class PreparedGlm54Stack:
             layer.functional(session=session)
         for layer in self.cycle1_layers:
             layer.functional(session=session)
+        for cr_attn_a, cr_attn_b, cr_mlp_a, cr_mlp_b in self.pipelined_reductions:
+            cr_attn_a.functional(session=session)
+            cr_attn_b.functional(session=session)
+            cr_mlp_a.functional(session=session)
+            cr_mlp_b.functional(session=session)
         if self.lm_head is not None:
             self.lm_head.functional(session=session)
         self.scratch = None
@@ -1424,6 +1624,304 @@ class PreparedGlm54Stack:
 
         return hidden, recorded_slab
 
+    def _run_pipelined_segment(
+        self,
+        hidden_a: torch.Tensor,
+        hidden_b: torch.Tensor,
+        idx_a: IndexMetadata,
+        idx_b: IndexMetadata,
+        layer_indices: range,
+        *,
+        full_indexed: IndexMetadata | None = None,
+        use_cycle1: bool = False,
+        prev_topk_a: torch.Tensor | None = None,
+        prev_len_a: torch.Tensor | None = None,
+        prev_topk_b: torch.Tensor | None = None,
+        prev_len_b: torch.Tensor | None = None,
+        cycle0_saved: (
+            list[tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]] | None
+        ) = None,
+        record_cycle0: (
+            list[tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]] | None
+        ) = None,
+        swa_a: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
+        swa_b: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
+        chunk_swa_caches: tuple[torch.Tensor, torch.Tensor] | None = None,
+        chunk_end_sp: torch.Tensor | None = None,
+        end_sp_a: torch.Tensor | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        pending_mlp_b = None
+
+        for step_idx, phys_idx in enumerate(layer_indices):
+            layer = self.cycle1_layers[phys_idx - self.loop_start] if use_cycle1 else self.layers[phys_idx]
+            cr_attn_a, cr_attn_b, cr_mlp_a, cr_mlp_b = self.pipelined_reductions[phys_idx]
+
+            if use_cycle1:
+                assert cycle0_saved is not None
+                (in_topk_a, in_len_a), (in_topk_b, in_len_b) = cycle0_saved[step_idx]
+            else:
+                in_topk_a, in_len_a = prev_topk_a, prev_len_a
+                in_topk_b, in_len_b = prev_topk_b, prev_len_b
+
+            extra_cache = None
+            ring_cache = None
+            if use_cycle1 and chunk_swa_caches is not None:
+                assert full_indexed is not None
+                loop_state = self.state.layers[phys_idx].loop
+                assert loop_state is not None
+                ring_cache = loop_state.cache
+                extra_cache = chunk_swa_caches[step_idx % 2]
+                _stage_swa_prior_op(
+                    ring_cache,
+                    extra_cache,
+                    full_indexed.positions,
+                    full_indexed.query_start_loc,
+                    full_indexed.state_slots,
+                    self.memory_capacity,
+                    self.loop_swa_window,
+                )
+
+            norm_in_a = torch.empty_like(hidden_a)
+            rms_norm(hidden_a, layer.input_layernorm_weight, norm_in_a, layer.eps, round_before_weight=True)
+            attn_part_a, out_topk_a, out_len_a = layer.attention(
+                norm_in_a,
+                idx_a,
+                prev_topk_indices=in_topk_a,
+                prev_selected_lengths=in_len_a,
+                swa_selected_indices=None if swa_a is None else swa_a[0],
+                swa_selected_lengths=None if swa_a is None else swa_a[1],
+                extra_cache=extra_cache,
+                extra_slots=None if swa_a is None else swa_a[2],
+                end_sp_override=chunk_end_sp if (use_cycle1 and self._dcp_recon_prefill) else None,
+            )
+
+            if pending_mlp_b is not None:
+                prev_cr_b, prev_pend_b, prev_res_b = pending_mlp_b
+                mlp_out_b = prev_cr_b.finish(prev_pend_b, attn_part_a)
+                hidden_b = prev_res_b + mlp_out_b
+                pending_mlp_b = None
+
+            pend_attn_a = cr_attn_a.start(attn_part_a, own_source=True)
+
+            norm_in_b = torch.empty_like(hidden_b)
+            rms_norm(hidden_b, layer.input_layernorm_weight, norm_in_b, layer.eps, round_before_weight=True)
+            attn_part_b, out_topk_b, out_len_b = layer.attention(
+                norm_in_b,
+                idx_b,
+                prev_topk_indices=in_topk_b,
+                prev_selected_lengths=in_len_b,
+                swa_selected_indices=None if swa_b is None else swa_b[0],
+                swa_selected_lengths=None if swa_b is None else swa_b[1],
+                extra_cache=extra_cache,
+                extra_slots=None if swa_b is None else swa_b[2],
+                prev_end_sp=(None if (use_cycle1 or not self._dcp_recon_prefill) else end_sp_a),
+                skip_kv_recon=bool(use_cycle1 and self._dcp_recon_prefill),
+            )
+
+            if use_cycle1 and extra_cache is not None and ring_cache is not None:
+                assert full_indexed is not None
+                _commit_swa_ring_op(
+                    extra_cache,
+                    ring_cache,
+                    full_indexed.positions,
+                    full_indexed.query_start_loc,
+                    full_indexed.state_slots,
+                    self.memory_capacity,
+                    self.loop_swa_window,
+                )
+
+            attn_out_a = cr_attn_a.finish(pend_attn_a, attn_part_b)
+            res_a = hidden_a + attn_out_a
+            norm_mlp_a = torch.empty_like(res_a)
+            rms_norm(
+                res_a,
+                layer.post_attention_layernorm_weight,
+                norm_mlp_a,
+                layer.post_eps,
+                round_before_weight=True,
+            )
+
+            pend_attn_b = cr_attn_b.start(attn_part_b, own_source=True, dependencies=(attn_out_a,))
+            mlp_part_a = (
+                layer.mlp(norm_mlp_a, num_valid_tokens=idx_a.num_tokens)
+                if layer.is_moe
+                else layer.mlp(norm_mlp_a)
+            )
+
+            attn_out_b = cr_attn_b.finish(pend_attn_b, mlp_part_a)
+            res_b = hidden_b + attn_out_b
+            norm_mlp_b = torch.empty_like(res_b)
+            rms_norm(
+                res_b,
+                layer.post_attention_layernorm_weight,
+                norm_mlp_b,
+                layer.post_eps,
+                round_before_weight=True,
+            )
+
+            pend_mlp_a = cr_mlp_a.start(mlp_part_a, own_source=True, dependencies=(attn_out_b,))
+            mlp_part_b = (
+                layer.mlp(norm_mlp_b, num_valid_tokens=idx_b.num_tokens)
+                if layer.is_moe
+                else layer.mlp(norm_mlp_b)
+            )
+
+            mlp_out_a = cr_mlp_a.finish(pend_mlp_a, mlp_part_b)
+            hidden_a = res_a + mlp_out_a
+
+            pend_mlp_b = cr_mlp_b.start(mlp_part_b, own_source=True, dependencies=(mlp_out_a,))
+            pending_mlp_b = (cr_mlp_b, pend_mlp_b, res_b)
+
+            if not use_cycle1:
+                prev_topk_a, prev_len_a = out_topk_a, out_len_a
+                prev_topk_b, prev_len_b = out_topk_b, out_len_b
+                if record_cycle0 is not None:
+                    record_cycle0.append(((out_topk_a, out_len_a), (out_topk_b, out_len_b)))
+
+        if pending_mlp_b is not None:
+            prev_cr_b, prev_pend_b, prev_res_b = pending_mlp_b
+            mlp_out_b = prev_cr_b.finish(prev_pend_b, hidden_a)
+            hidden_b = prev_res_b + mlp_out_b
+
+        return hidden_a, hidden_b, prev_topk_a, prev_len_a, prev_topk_b, prev_len_b
+
+    def _forward_pipelined_prefill(self, metadata: DecoderMetadata) -> torch.Tensor:
+        indexed = metadata.indexed
+        half = self.half_tokens
+        idx_a = _slice_prefill_index_metadata(indexed, 0, half, half)
+        idx_b = _slice_prefill_index_metadata(indexed, half, self.tokens, half)
+
+        end_sp_a: torch.Tensor | None = None
+        chunk_end_sp: torch.Tensor | None = None
+        if self._dcp_recon_prefill:
+            _, end_sp_a = _compute_sp_bounds(
+                idx_a.positions, page_tokens=self.page_tokens, max_superpages=self._logical_blocks
+            )
+            _, chunk_end_sp = _compute_sp_bounds(
+                indexed.positions, page_tokens=self.page_tokens, max_superpages=self._logical_blocks
+            )
+
+        hidden = self._embed(metadata)
+        if self.vision is not None:
+            self.vision.inject(metadata, hidden)
+        hidden_a, hidden_b = hidden[:half], hidden[half:]
+
+        # 1. Prelude
+        hidden_a, hidden_b, tk_a, ln_a, tk_b, ln_b = self._run_pipelined_segment(
+            hidden_a,
+            hidden_b,
+            idx_a,
+            idx_b,
+            range(0, self.loop_start),
+            end_sp_a=end_sp_a,
+        )
+
+        # 2. Loop cycle 0
+        c0_in_a = hidden_a.clone()
+        c0_in_b = hidden_b.clone()
+        beta0_a = self.loop_gates[0].compute_beta(c0_in_a)
+        beta0_b = self.loop_gates[0].compute_beta(c0_in_b)
+        first_cycle_topk_ab: list[tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]] = []
+        hidden_a, hidden_b, tk_a, ln_a, tk_b, ln_b = self._run_pipelined_segment(
+            hidden_a,
+            hidden_b,
+            idx_a,
+            idx_b,
+            range(self.loop_start, self.loop_end),
+            prev_topk_a=tk_a,
+            prev_len_a=ln_a,
+            prev_topk_b=tk_b,
+            prev_len_b=ln_b,
+            record_cycle0=first_cycle_topk_ab,
+            end_sp_a=end_sp_a,
+        )
+        hidden_a = self.loop_gates[0].apply_residual(c0_in_a, hidden_a, beta0_a)
+        hidden_b = self.loop_gates[0].apply_residual(c0_in_b, hidden_b, beta0_b)
+
+        # 3. Loop cycle 1
+        c1_in_a = hidden_a.clone()
+        c1_in_b = hidden_b.clone()
+        beta1_a = self.loop_gates[1].compute_beta(c1_in_a)
+        beta1_b = self.loop_gates[1].compute_beta(c1_in_b)
+        chunk_swa_caches: tuple[torch.Tensor, torch.Tensor] | None = None
+        if self._use_ring_swa_staging:
+            chunk_swa_slots = torch.empty((self.tokens,), dtype=torch.int64, device=hidden.device)
+            chunk_swa_indices = torch.empty(
+                (self.tokens, self.loop_swa_window), dtype=torch.int32, device=hidden.device
+            )
+            chunk_swa_lengths = torch.empty((self.tokens,), dtype=torch.int32, device=hidden.device)
+            _build_chunk_swa_slots_op(
+                indexed.positions,
+                indexed.requests,
+                indexed.query_start_loc,
+                chunk_swa_slots,
+                chunk_swa_indices,
+                chunk_swa_lengths,
+                self.loop_swa_window,
+            )
+            buf0 = torch.empty(
+                (self._chunk_swa_blocks, self._extra_page_size, LATENT_RECORD_BYTES),
+                dtype=torch.uint8,
+                device=hidden.device,
+            )
+            buf1 = torch.empty(
+                (self._chunk_swa_blocks, self._extra_page_size, LATENT_RECORD_BYTES),
+                dtype=torch.uint8,
+                device=hidden.device,
+            )
+            chunk_swa_caches = (buf0, buf1)
+            swa_a = (chunk_swa_indices[:half], chunk_swa_lengths[:half], chunk_swa_slots[:half])
+            swa_b = (chunk_swa_indices[half:], chunk_swa_lengths[half:], chunk_swa_slots[half:])
+        else:
+            swa_indices, swa_lengths = self.swa_slot_builder(
+                indexed.positions,
+                indexed.requests,
+                indexed.swa_block_table,
+            )
+            swa_a = (swa_indices[:half], swa_lengths[:half], None)
+            swa_b = (swa_indices[half:], swa_lengths[half:], None)
+
+        hidden_a, hidden_b, _, _, _, _ = self._run_pipelined_segment(
+            hidden_a,
+            hidden_b,
+            idx_a,
+            idx_b,
+            range(self.loop_start, self.loop_end),
+            full_indexed=indexed,
+            use_cycle1=True,
+            cycle0_saved=first_cycle_topk_ab,
+            swa_a=swa_a,
+            swa_b=swa_b,
+            chunk_swa_caches=chunk_swa_caches,
+            chunk_end_sp=chunk_end_sp,
+            end_sp_a=end_sp_a,
+        )
+        hidden_a = self.loop_gates[1].apply_residual(c1_in_a, hidden_a, beta1_a)
+        hidden_b = self.loop_gates[1].apply_residual(c1_in_b, hidden_b, beta1_b)
+
+        # 4. Coda
+        (tk_a, ln_a), (tk_b, ln_b) = first_cycle_topk_ab[-1]
+        hidden_a, hidden_b, _, _, _, _ = self._run_pipelined_segment(
+            hidden_a,
+            hidden_b,
+            idx_a,
+            idx_b,
+            range(self.loop_end, len(self.layers)),
+            prev_topk_a=tk_a,
+            prev_len_a=ln_a,
+            prev_topk_b=tk_b,
+            prev_len_b=ln_b,
+            end_sp_a=end_sp_a,
+        )
+        return torch.cat((hidden_a, hidden_b), dim=0)
+
     def __call__(
         self,
         metadata: DecoderMetadata,
@@ -1437,6 +1935,32 @@ class PreparedGlm54Stack:
         """Run the full looped forward and return ``(sampled_hidden, logits, full_hidden, swa_records)``."""
         if getattr(self.weights, "steering", None) is not None and metadata.steering_scale is None:
             raise ValueError("steering-enabled GLM-5.4 decoder requires per-token steering_scale metadata")
+
+        if self.pipelined_prefill:
+            hidden = self._forward_pipelined_prefill(metadata)
+            swa_records = None
+            if not self.need_final_norm:
+                return None, None, None, swa_records
+            full_hidden: torch.Tensor | None = None
+            if self.full_feedback or self.scoring is not None:
+                normalized = torch.empty_like(hidden)
+                rms_norm(hidden, self.norm_weight, normalized, self.norm_eps, round_before_weight=True)
+                if self.scoring is not None:
+                    self.scoring(normalized)
+                if self.full_feedback:
+                    full_hidden = normalized
+                sampled_hidden = normalized[metadata.sample_indices]
+            else:
+                selected = hidden[metadata.sample_indices]
+                sampled_hidden = torch.empty_like(selected)
+                rms_norm(selected, self.norm_weight, sampled_hidden, self.norm_eps, round_before_weight=True)
+            if not self.sample:
+                return sampled_hidden, None, full_hidden, swa_records
+            assert self.lm_head is not None
+            logits = self.lm_head(sampled_hidden)
+            if self.full_feedback and self.scoring is None and full_hidden is not None:
+                order_barrier(full_hidden, [logits])
+            return sampled_hidden, logits, full_hidden, swa_records
 
         indexed = metadata.indexed
         num_valid_tokens = indexed.num_tokens

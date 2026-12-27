@@ -373,9 +373,8 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def prefill_capacities(self) -> tuple[int, ...]:
         caps = prefill_capacities(self.prefill_chunk_size)
-        if self.tiered_moe_offload.enabled and 128 < self.prefill_chunk_size and 128 not in caps:
-            return (128, *caps)
-        return caps
+        small = tuple(c for c in (64, 128) if c < self.prefill_chunk_size and c not in caps)
+        return (*small, *caps)
 
     @property
     def batch_capacities(self) -> tuple[int, ...]:
@@ -879,7 +878,7 @@ def prepare_rank(
                 assert dcp_group is not None
                 dcp_ipc = None if core_storage is None else core_storage.peer_storage.for_group(dcp_group)
                 from b12x.comm.pcie.pcie_dcp_kv_reconstruct import PCIeDCPKVReconstruct
-                from .contract import LATENT_RECORD_BYTES
+                from .contract import INDEX_RECORD_BYTES, LATENT_RECORD_BYTES
 
                 dcp_kv_reconstruct = PCIeDCPKVReconstruct.from_exchange_group(
                     exchange_group=dcp_group,
@@ -889,9 +888,17 @@ def prepare_rank(
                     stream_affine=False,
                 )
                 dcp_cleanup.append(dcp_kv_reconstruct)
-                # One shared reconstruction buffer (656 MiB @ 1M) reused across all layers & prefill graphs.
+                # One shared latent KV reconstruction buffer (656 MiB @ 1M) reused across all layers & prefill graphs.
                 dcp_recon_buffer = torch.empty(
                     (blocks * dcp_degree, PAGE_RECORDS, LATENT_RECORD_BYTES),
+                    dtype=torch.uint8,
+                    device=device,
+                )
+                # Disjoint raw + planar index reconstruction buffer (2 * 132 MiB = 264 MiB @ 1M).
+                # Kept separate from dcp_recon_buffer so Half A latent recon and Half B incremental
+                # index/latent recon never overwrite each other's [0, end_sp_A) prefix.
+                dcp_index_recon_buffer = torch.empty(
+                    (2 * blocks * dcp_degree, PAGE_RECORDS * INDEX_RECORD_BYTES),
                     dtype=torch.uint8,
                     device=device,
                 )
@@ -947,6 +954,7 @@ def prepare_rank(
                     subgroup_closer=subgroup_closer,
                     kv_reconstruct=dcp_kv_reconstruct,
                     recon_buffer=dcp_recon_buffer,
+                    index_recon_buffer=dcp_index_recon_buffer,
                 )
             dcp_shards = None if dcp_context is None else dcp_context.shards
 

@@ -75,6 +75,7 @@ from .dcp import (
     Glm54DCPContext,
     ProcessGroupCloser,
     align_dcp_context,
+    subgroup_head_widths,
 )
 from .frontend import chat_template_asset
 from .generation import PreparedGeneration
@@ -895,8 +896,11 @@ def prepare_rank(
                 )
                 dcp_cleanup.append(dcp_topk_allgather)
                 max_slice = min(config.token_capacity, DCP_SLICE_ROWS)
-                q_gather_bytes = dcp_degree * max_slice * 16 * ABSORBED_HEAD_DIM * 2
-                lse_gather_bytes = dcp_degree * max_slice * 24 * (KV_LORA_RANK + 2) * 2
+                sub_widths = subgroup_head_widths(shard.world_size, 0, shard.rank, dcp_degree)
+                max_h = max(sub_widths)
+                max_pack_heads = sum(sub_widths) - min(sub_widths)
+                q_gather_bytes = dcp_degree * max_slice * max_h * ABSORBED_HEAD_DIM * 2
+                lse_gather_bytes = dcp_degree * max_slice * max_pack_heads * (KV_LORA_RANK + 2) * 2
                 dcp_head_allgather = create_sm_all_gather_runtime(
                     dcp_group,
                     device,
@@ -968,6 +972,8 @@ def prepare_rank(
             if dcp_degree > 1:
                 tuning_payload["dcp_degree"] = dcp_degree
                 forward_namespace["dcp_degree"] = dcp_degree
+                forward_namespace["dcp_slice_rows"] = DCP_SLICE_ROWS
+                forward_namespace["dcp_topk_max_rows"] = DCP_TOPK_MAX_ROWS
             tuning_identity = hashlib.sha256(
                 json.dumps(tuning_payload, sort_keys=True).encode()
             ).hexdigest()

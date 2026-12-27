@@ -22,8 +22,8 @@ from .sharding import align_dcp_context, layer_attention_head_widths
 GROUP_TOKENS: int = 4
 LOCAL_PAGE_RECORDS: int = PAGE_RECORDS
 SUPPORTED_DCP_DEGREES: tuple[int, ...] = (1, 3)
-DCP_SLICE_ROWS: int = 256
-DCP_TOPK_MAX_ROWS: int = 256
+DCP_SLICE_ROWS: int = 2048
+DCP_TOPK_MAX_ROWS: int = 2048
 
 
 def subgroup_head_widths(

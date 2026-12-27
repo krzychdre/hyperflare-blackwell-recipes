@@ -2162,3 +2162,25 @@ def test_run_schedule_fails_closed_without_overlap_owner_and_on_invalid_schedule
         glm_block._run_schedule(x_glm, schedule=SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE)
     with pytest.raises(ValueError):
         glm_block._run_schedule(x_glm, schedule="not_a_schedule")
+
+
+def test_schedule_forward_catalog_names_match_across_ranks_with_distinct_plan_digests():
+    key = make_shared_expert_schedule_key(
+        hidden=6144,
+        sh_intermediate=384,
+        routed_signature={"recipe": "glm54", "routed_intermediate": 320, "world_size": 6},
+        rows=128,
+        active_sms=188,
+    )
+    candidates = (SHARED_EXPERT_SCHEDULE_SERIAL, SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE)
+    # Different ranks with the same geometry share catalog keys while tagging compilation_variant by plan digest.
+    names_rank0 = expert_overlap._schedule_forward_names(key, candidates, variant_index=0)
+    names_rank1 = expert_overlap._schedule_forward_names(key, candidates, variant_index=0)
+    assert names_rank0 == names_rank1
+    # Distinct buckets on the same rank still receive unique catalog names via variant_index.
+    names_bucket1 = expert_overlap._schedule_forward_names(key, candidates, variant_index=1)
+    assert names_bucket1 != names_rank0
+    fwd0 = expert_overlap._ScheduleCandidateForward(lambda: None, plan_digest="aaaa1111")
+    fwd1 = expert_overlap._ScheduleCandidateForward(lambda: None, plan_digest="bbbb2222")
+    assert fwd0.compilation_variant == "paaaa1111"
+    assert fwd1.compilation_variant == "pbbbb2222"

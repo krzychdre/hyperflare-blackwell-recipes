@@ -31,12 +31,15 @@ from hyperflare_recipes.recipes.glm54.dcp import (
     filter_global_to_local_physical,
     subgroup_head_widths,
 )
+from hyperflare_recipes.recipes import resolve
 from hyperflare_recipes.recipes.glm54.mtp import DraftMetadata
 from hyperflare_recipes.recipes.glm54.pool import ContinuationPool, page_bytes
 from hyperflare_recipes.recipes.glm54.recipe import RECIPE
 from hyperflare_recipes.recipes.glm54.state import continuation_layout, resolve_page_geometry
-from ignition.cli import UsageError
-from ignition.planning import GpuInfo, ParameterContext, plan
+from ignition import planning
+from ignition.errors import UsageError
+from ignition.parameters import ParameterContext
+from tests.recipes.test_glm54_recipe import GIB, SM120_96G_BYTES, _gpu
 
 
 class _FakeSubgroupAllGather:
@@ -325,11 +328,19 @@ def test_dcp3_subgroup_head_widths_and_parameter_validation():
         assert sum(w_sub0) == 32
         assert sorted(w_sub0) == [8, 8, 16]
 
-    gpus6 = tuple(GpuInfo(i, (12, 0), 95_590 * (1 << 20), 95_590 * (1 << 20)) for i in range(6))
-    gpus8 = tuple(GpuInfo(i, (12, 0), 95_590 * (1 << 20), 95_590 * (1 << 20)) for i in range(8))
+    model = resolve("glm-5.4-nvfp4")
+    gpus6 = tuple(_gpu(i, SM120_96G_BYTES, total_bytes=96 * GIB) for i in range(6))
+    gpus8 = tuple(_gpu(i, SM120_96G_BYTES, total_bytes=96 * GIB) for i in range(8))
 
     params_d3 = replace(RECIPE.parameters, dcp_degree=3)
-    planned = plan(RECIPE, gpus6, selected=tuple(range(6)), parameters=params_d3)
+    planned = planning.plan(
+        model.recipe,
+        model.checkpoint,
+        gpus6,
+        selected=tuple(range(6)),
+        parameters=params_d3,
+        reserve_bytes=0,
+    )
     assert planned.world_size == 6
     assert planned.parameters.dcp_degree == 3
 

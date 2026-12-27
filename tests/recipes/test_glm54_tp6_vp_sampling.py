@@ -14,10 +14,13 @@ from hyperflare_recipes.components import collectives
 from hyperflare_recipes.components.collectives import PreparedRowMajorSmP2PAllGather
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.vocabulary_sampling import _make_exchange
+from hyperflare_recipes.recipes import resolve
 from hyperflare_recipes.recipes.glm54.bootstrap import PreparationConfig
-from hyperflare_recipes.recipes.glm54.recipe import RECIPE, Glm54Parameters
-from ignition.cli import UsageError
-from ignition.planning import GpuInfo, ParameterContext, SpeculationParameters, plan
+from hyperflare_recipes.recipes.glm54.recipe import RECIPE
+from ignition import planning
+from ignition.errors import UsageError
+from ignition.parameters import ParameterContext, SpeculationParameters
+from tests.recipes.test_glm54_recipe import GIB, SM120_96G_BYTES, _gpu
 
 
 class _FakeSmP2PRuntime:
@@ -120,7 +123,8 @@ def test_make_exchange_selects_row_major_sm_p2p(monkeypatch):
 
 
 def test_glm54_vp_sampling_parameter_validation_and_planning():
-    gpus6 = tuple(GpuInfo(i, (12, 0), 95_590 * (1 << 20), 95_590 * (1 << 20)) for i in range(6))
+    model = resolve("glm-5.4-nvfp4")
+    gpus6 = tuple(_gpu(i, SM120_96G_BYTES, total_bytes=96 * GIB) for i in range(6))
 
     # Accepts TP6 with positive learned draft depth.
     params_ok = replace(
@@ -128,7 +132,14 @@ def test_glm54_vp_sampling_parameter_validation_and_planning():
         vocabulary_parallel_sampling=True,
         speculation=SpeculationParameters(draft_tokens=7, max_draft_tokens=7, token_capacity=128),
     )
-    planned = plan(RECIPE, gpus6, selected=tuple(range(6)), parameters=params_ok)
+    planned = planning.plan(
+        model.recipe,
+        model.checkpoint,
+        gpus6,
+        selected=tuple(range(6)),
+        parameters=params_ok,
+        reserve_bytes=0,
+    )
     assert planned.world_size == 6
     assert planned.parameters.vocabulary_parallel_sampling is True
     assert planned.parameters.to_dict()["speculation"]["vocabulary_parallel_sampling"] is True

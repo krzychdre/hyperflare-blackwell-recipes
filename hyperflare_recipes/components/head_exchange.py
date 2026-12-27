@@ -251,3 +251,574 @@ class PreparedLseReduceScatter:
             return output
         _lse_reduce_scatter(partial, lse, output, self.handle)
         return output
+
+
+# ---------------------------------------------------------------------------
+# Variable-Head 3-Rank SM-P2P Exchange (Zero-Pad Period-3 DCP=3)
+# ---------------------------------------------------------------------------
+
+
+def variable_pack_width(head_widths: tuple[int, int, int], head_dim: int) -> int:
+    """Uniform BF16 pack width covering the largest peer-head payload across 3 variable-width ranks."""
+    if len(head_widths) != 3 or any(type(h) is not int or h <= 0 for h in head_widths):
+        raise ValueError(f"variable 3-rank head exchange requires 3 positive head counts, got {head_widths!r}")
+    if type(head_dim) is not int or head_dim <= 0 or head_dim % 8 != 0:
+        raise ValueError(f"head_dim must be a positive multiple of 8, got {head_dim!r}")
+    max_pack_heads = sum(head_widths) - min(head_widths)
+    return max_pack_heads * (head_dim + 2)
+
+
+def _variable_peer_layout(head_widths: tuple[int, int, int], my_rank: int) -> dict[str, int]:
+    """Compute static peer offsets and pack slots for 3-rank variable-width LSE exchange."""
+    h0, h1, h2 = head_widths
+    offsets = (0, h0, h0 + h1)
+    peers = tuple(r for r in range(3) if r != my_rank)
+    p0, p1 = peers
+    # Each source rank s packs its two peers in ascending rank order starting at slot 0.
+    slot_in_peer: dict[int, int] = {}
+    for s in peers:
+        s_peers = [r for r in range(3) if r != s]
+        slot_in_peer[s] = 0 if s_peers[0] == my_rank else head_widths[s_peers[0]]
+    return {
+        "my_offset": offsets[my_rank],
+        "my_heads": head_widths[my_rank],
+        "p0": p0,
+        "p1": p1,
+        "p0_offset": offsets[p0],
+        "p0_heads": head_widths[p0],
+        "p1_offset": offsets[p1],
+        "p1_heads": head_widths[p1],
+        "src0_slot": slot_in_peer[p0],
+        "src1_slot": slot_in_peer[p1],
+    }
+
+
+@triton.jit
+def _unpack_variable_q_kernel(
+    Received,
+    Output,
+    rank_stride,
+    row_stride,
+    head_stride,
+    out_row_stride,
+    out_head_stride,
+    H0: tl.constexpr,
+    H1: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    if head < H0:
+        src_rank = 0
+        src_head = head
+    elif head < H0 + H1:
+        src_rank = 1
+        src_head = head - H0
+    else:
+        src_rank = 2
+        src_head = head - H0 - H1
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < DIM
+    src_ptr = Received + src_rank * rank_stride + row * row_stride + src_head * head_stride + cols
+    dst_ptr = Output + row * out_row_stride + head * out_head_stride + cols
+    tl.store(dst_ptr, tl.load(src_ptr, mask=mask, eviction_policy="evict_first"), mask=mask)
+
+
+@triton.jit
+def _pack_variable_lse_kernel(
+    Partial,
+    Lse,
+    Send,
+    SendLse,
+    partial_row_stride,
+    partial_head_stride,
+    lse_row_stride,
+    send_row_stride,
+    send_lse_row_stride,
+    P0_OFFSET: tl.constexpr,
+    P0_HEADS: tl.constexpr,
+    P1_OFFSET: tl.constexpr,
+    DIM: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    slot = tl.program_id(1)
+    global_head = (P0_OFFSET + slot) if slot < P0_HEADS else (P1_OFFSET + (slot - P0_HEADS))
+    cols = tl.arange(0, DIM)
+    vals = tl.load(
+        Partial + row * partial_row_stride + global_head * partial_head_stride + cols,
+        eviction_policy="evict_first",
+    )
+    tl.store(Send + row * send_row_stride + slot * DIM + cols, vals)
+    lse_val = tl.load(Lse + row * lse_row_stride + global_head)
+    tl.store(SendLse + row * send_lse_row_stride + slot, lse_val)
+
+
+@triton.jit
+def _merge_variable_lse_kernel(
+    Received,
+    ReceivedLse,
+    Partial,
+    Lse,
+    Output,
+    rec_rank_stride,
+    rec_row_stride,
+    rec_lse_rank_stride,
+    rec_lse_row_stride,
+    partial_row_stride,
+    partial_head_stride,
+    lse_row_stride,
+    out_row_stride,
+    out_head_stride,
+    MY_OFFSET: tl.constexpr,
+    P0: tl.constexpr,
+    P1: tl.constexpr,
+    SRC0_SLOT: tl.constexpr,
+    SRC1_SLOT: tl.constexpr,
+    DIM: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    cols = tl.arange(0, DIM)
+    own_head = MY_OFFSET + head
+    own_lse = tl.load(Lse + row * lse_row_stride + own_head)
+    lse0 = tl.load(ReceivedLse + P0 * rec_lse_rank_stride + row * rec_lse_row_stride + (SRC0_SLOT + head))
+    lse1 = tl.load(ReceivedLse + P1 * rec_lse_rank_stride + row * rec_lse_row_stride + (SRC1_SLOT + head))
+
+    largest = tl.maximum(own_lse, tl.maximum(lse0, lse1))
+    base = tl.where(largest > -float("inf"), largest, 0.0)
+    w_own = tl.exp(own_lse - base)
+    w0 = tl.exp(lse0 - base)
+    w1 = tl.exp(lse1 - base)
+    total = w_own + w0 + w1
+
+    v_own = tl.load(
+        Partial + row * partial_row_stride + own_head * partial_head_stride + cols,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    v0 = tl.load(
+        Received + P0 * rec_rank_stride + row * rec_row_stride + (SRC0_SLOT + head) * DIM + cols,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    v1 = tl.load(
+        Received + P1 * rec_rank_stride + row * rec_row_stride + (SRC1_SLOT + head) * DIM + cols,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+
+    combined = (
+        tl.where(w_own > 0, w_own * v_own, 0.0)
+        + tl.where(w0 > 0, w0 * v0, 0.0)
+        + tl.where(w1 > 0, w1 * v1, 0.0)
+    )
+    result = tl.where(total > 0, combined / total, 0.0)
+    tl.store(
+        Output + row * out_row_stride + head * out_head_stride + cols,
+        result.to(Output.dtype.element_ty),
+    )
+
+
+class PreparedVariableHeadGather:
+    """Gather variable-width absorbed queries ``(H0, H1, H2)`` -> ``[rows, H0+H1+H2, D]`` over SM-P2P."""
+
+    def __init__(
+        self,
+        query: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        head_widths: tuple[int, int, int],
+        my_rank: int,
+        runtime,
+        session,
+        coordinator,
+        name: str,
+    ) -> None:
+        from hyperflare_recipes.components.collectives import PreparedAllGather
+        from ignition.preparation.tuning import register_finalizer
+
+        if len(head_widths) != 3 or not 0 <= my_rank < 3:
+            raise ValueError(f"PreparedVariableHeadGather requires 3 head widths and rank in 0..2, got {head_widths!r}, {my_rank!r}")
+        h0, h1, h2 = (int(h) for h in head_widths)
+        total_heads = h0 + h1 + h2
+        max_heads = max(h0, h1, h2)
+        my_heads = (h0, h1, h2)[my_rank]
+        rows, q_heads, dim = int(query.shape[0]), int(query.shape[1]), int(query.shape[2])
+        if (
+            query.ndim != 3
+            or query.dtype != torch.bfloat16
+            or q_heads != my_heads
+            or tuple(output.shape) != (rows, total_heads, dim)
+            or output.dtype != torch.bfloat16
+            or output.device != query.device
+        ):
+            raise ValueError(
+                f"PreparedVariableHeadGather requires BF16 query [{rows}, {my_heads}, {dim}] "
+                f"and output [{rows}, {total_heads}, {dim}] on one device"
+            )
+        self.head_widths = (h0, h1, h2)
+        self.my_rank = int(my_rank)
+        self.my_heads = my_heads
+        self.max_heads = max_heads
+        self.total_heads = total_heads
+        self.rows = rows
+        self.dim = dim
+        self._block_d = max(64, triton.next_power_of_2(dim))
+        self.device = query.device
+        self._functional = False
+
+        self.output: torch.Tensor | None = output
+        self.send: torch.Tensor | None = (
+            query
+            if my_heads == max_heads
+            else torch.zeros((rows, max_heads, dim), dtype=torch.bfloat16, device=query.device)
+        )
+        self.received: torch.Tensor | None = torch.zeros(
+            (3, rows, max_heads, dim), dtype=torch.bfloat16, device=query.device
+        )
+        self.gather = PreparedAllGather(
+            self.send,
+            self.received,
+            runtime=runtime,
+            session=session,
+            coordinator=coordinator,
+            name=f"{name}.gather",
+        )
+        if session is not None and query.is_cuda:
+            register_finalizer(session, self._warmup_triton)
+
+    def _warmup_triton(self) -> None:
+        if self.device.type != "cuda":
+            return
+        from ignition.preparation.triton import warmup_triton
+
+        h0, h1, _ = self.head_widths
+        rec = torch.empty((3, self.rows, self.max_heads, self.dim), dtype=torch.bfloat16, device=self.device)
+        out = torch.empty((self.rows, self.total_heads, self.dim), dtype=torch.bfloat16, device=self.device)
+        with torch.cuda.device(self.device):
+            warmup_triton(
+                _unpack_variable_q_kernel,
+                (
+                    rec,
+                    out,
+                    rec.stride(0),
+                    rec.stride(1),
+                    rec.stride(2),
+                    out.stride(0),
+                    out.stride(1),
+                ),
+                (self.rows, self.total_heads),
+                H0=h0,
+                H1=h1,
+                DIM=self.dim,
+                BLOCK_D=self._block_d,
+                num_warps=4,
+            )
+
+    def functional(self, *, session):
+        if self._functional:
+            return self
+        assert self.output is not None
+        self.output_layout = (tuple(self.output.shape), tuple(self.output.stride()), self.output.dtype)
+        self.output = None
+        self.send = None
+        self.received = None
+        self.gather.functional(session=session)
+        self._functional = True
+        return self
+
+    def __call__(self, query: torch.Tensor) -> torch.Tensor:
+        if self.my_heads == self.max_heads:
+            send = query.contiguous()
+        else:
+            send = (
+                torch.zeros((self.rows, self.max_heads, self.dim), dtype=torch.bfloat16, device=query.device)
+                if self.send is None
+                else self.send
+            )
+            send[:, : self.my_heads, :].copy_(query)
+        received = self.gather(send)
+        output = (
+            torch.empty_strided(
+                self.output_layout[0],
+                self.output_layout[1],
+                dtype=self.output_layout[2],
+                device=query.device,
+            )
+            if self.output is None
+            else self.output
+        )
+        h0, h1, h2 = self.head_widths
+        if query.is_cuda:
+            _launch(
+                _unpack_variable_q_kernel,
+                (self.rows, self.total_heads),
+                (
+                    received,
+                    output,
+                    received.stride(0),
+                    received.stride(1),
+                    received.stride(2),
+                    output.stride(0),
+                    output.stride(1),
+                ),
+                H0=h0,
+                H1=h1,
+                DIM=self.dim,
+                BLOCK_D=self._block_d,
+                num_warps=4,
+            )
+        else:
+            output[:, :h0, :].copy_(received[0, :, :h0, :])
+            output[:, h0 : h0 + h1, :].copy_(received[1, :, :h1, :])
+            output[:, h0 + h1 : h0 + h1 + h2, :].copy_(received[2, :, :h2, :])
+        return output
+
+
+class PreparedVariableLseReduceScatter:
+    """Combine 3-rank partial attention by natural-log LSE for variable head widths ``(H0, H1, H2)`` over SM-P2P."""
+
+    def __init__(
+        self,
+        partial: torch.Tensor,
+        lse: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        head_widths: tuple[int, int, int],
+        my_rank: int,
+        runtime,
+        session,
+        coordinator,
+        name: str,
+    ) -> None:
+        from hyperflare_recipes.components.collectives import PreparedAllGather
+        from ignition.preparation.tuning import register_finalizer
+
+        if len(head_widths) != 3 or not 0 <= my_rank < 3:
+            raise ValueError(
+                f"PreparedVariableLseReduceScatter requires 3 head widths and rank in 0..2, got {head_widths!r}, {my_rank!r}"
+            )
+        widths = tuple(int(h) for h in head_widths)
+        total_heads = sum(widths)
+        rows, p_heads, dim = int(partial.shape[0]), int(partial.shape[1]), int(partial.shape[2])
+        my_heads = widths[my_rank]
+        if (
+            partial.ndim != 3
+            or partial.dtype != torch.bfloat16
+            or p_heads != total_heads
+            or dim & (dim - 1) != 0
+            or tuple(lse.shape) != (rows, total_heads)
+            or lse.dtype != torch.float32
+            or tuple(output.shape) != (rows, my_heads, dim)
+            or output.dtype != torch.bfloat16
+            or lse.device != partial.device
+            or output.device != partial.device
+        ):
+            raise ValueError(
+                f"PreparedVariableLseReduceScatter requires BF16 partial [{rows}, {total_heads}, {dim}] (power-of-2 dim), "
+                f"FP32 LSE [{rows}, {total_heads}], and BF16 output [{rows}, {my_heads}, {dim}] on one device"
+            )
+        self.head_widths = widths
+        self.my_rank = int(my_rank)
+        self.rows = rows
+        self.total_heads = total_heads
+        self.dim = dim
+        self.device = partial.device
+        self._layout = _variable_peer_layout(widths, my_rank)
+        self.max_pack_heads = total_heads - min(widths)
+        self.pack_heads = total_heads - my_heads
+        self.width = variable_pack_width(widths, dim)
+        self._lse_offset_f32 = (self.max_pack_heads * dim) // 2
+        self._functional = False
+
+        self.output: torch.Tensor | None = output
+        self.send: torch.Tensor | None = torch.zeros((rows, self.width), dtype=torch.bfloat16, device=partial.device)
+        self.received: torch.Tensor | None = torch.zeros(
+            (3, rows, self.width), dtype=torch.bfloat16, device=partial.device
+        )
+        self.gather = PreparedAllGather(
+            self.send,
+            self.received,
+            runtime=runtime,
+            session=session,
+            coordinator=coordinator,
+            name=f"{name}.gather",
+        )
+        if session is not None and partial.is_cuda:
+            register_finalizer(session, self._warmup_triton)
+
+    def _warmup_triton(self) -> None:
+        if self.device.type != "cuda":
+            return
+        from ignition.preparation.triton import warmup_triton
+
+        ly = self._layout
+        partial = torch.empty((self.rows, self.total_heads, self.dim), dtype=torch.bfloat16, device=self.device)
+        lse = torch.empty((self.rows, self.total_heads), dtype=torch.float32, device=self.device)
+        send = torch.empty((self.rows, self.width), dtype=torch.bfloat16, device=self.device)
+        send_lse = send.view(torch.float32)[:, self._lse_offset_f32 :]
+        rec = torch.empty((3, self.rows, self.width), dtype=torch.bfloat16, device=self.device)
+        rec_lse = rec.view(torch.float32)[:, :, self._lse_offset_f32 :]
+        out = torch.empty((self.rows, ly["my_heads"], self.dim), dtype=torch.bfloat16, device=self.device)
+        with torch.cuda.device(self.device):
+            warmup_triton(
+                _pack_variable_lse_kernel,
+                (
+                    partial,
+                    lse,
+                    send,
+                    send_lse,
+                    partial.stride(0),
+                    partial.stride(1),
+                    lse.stride(0),
+                    send.stride(0),
+                    send_lse.stride(0),
+                ),
+                (self.rows, self.pack_heads),
+                P0_OFFSET=ly["p0_offset"],
+                P0_HEADS=ly["p0_heads"],
+                P1_OFFSET=ly["p1_offset"],
+                DIM=self.dim,
+                num_warps=4,
+            )
+            warmup_triton(
+                _merge_variable_lse_kernel,
+                (
+                    rec,
+                    rec_lse,
+                    partial,
+                    lse,
+                    out,
+                    rec.stride(0),
+                    rec.stride(1),
+                    rec_lse.stride(0),
+                    rec_lse.stride(1),
+                    partial.stride(0),
+                    partial.stride(1),
+                    lse.stride(0),
+                    out.stride(0),
+                    out.stride(1),
+                ),
+                (self.rows, ly["my_heads"]),
+                MY_OFFSET=ly["my_offset"],
+                P0=ly["p0"],
+                P1=ly["p1"],
+                SRC0_SLOT=ly["src0_slot"],
+                SRC1_SLOT=ly["src1_slot"],
+                DIM=self.dim,
+                num_warps=4,
+            )
+
+    def functional(self, *, session):
+        if self._functional:
+            return self
+        assert self.output is not None
+        self.output_layout = (tuple(self.output.shape), tuple(self.output.stride()), self.output.dtype)
+        self.output = None
+        self.send = None
+        self.received = None
+        self.gather.functional(session=session)
+        self._functional = True
+        return self
+
+    def __call__(self, partial: torch.Tensor, lse: torch.Tensor) -> torch.Tensor:
+        ly = self._layout
+        send = (
+            torch.zeros((self.rows, self.width), dtype=torch.bfloat16, device=partial.device)
+            if self.send is None
+            else self.send
+        )
+        send_lse = send.view(torch.float32)[:, self._lse_offset_f32 :]
+        if partial.is_cuda:
+            _launch(
+                _pack_variable_lse_kernel,
+                (self.rows, self.pack_heads),
+                (
+                    partial,
+                    lse,
+                    send,
+                    send_lse,
+                    partial.stride(0),
+                    partial.stride(1),
+                    lse.stride(0),
+                    send.stride(0),
+                    send_lse.stride(0),
+                ),
+                P0_OFFSET=ly["p0_offset"],
+                P0_HEADS=ly["p0_heads"],
+                P1_OFFSET=ly["p1_offset"],
+                DIM=self.dim,
+                num_warps=4,
+            )
+        else:
+            p0_o, p0_h = ly["p0_offset"], ly["p0_heads"]
+            p1_o, p1_h = ly["p1_offset"], ly["p1_heads"]
+            send[:, : p0_h * self.dim].copy_(partial[:, p0_o : p0_o + p0_h, :].reshape(self.rows, -1))
+            send[:, p0_h * self.dim : (p0_h + p1_h) * self.dim].copy_(
+                partial[:, p1_o : p1_o + p1_h, :].reshape(self.rows, -1)
+            )
+            send_lse[:, :p0_h].copy_(lse[:, p0_o : p0_o + p0_h])
+            send_lse[:, p0_h : p0_h + p1_h].copy_(lse[:, p1_o : p1_o + p1_h])
+
+        received = self.gather(send)
+        received_lse = received.view(torch.float32)[:, :, self._lse_offset_f32 :]
+        output = (
+            torch.empty_strided(
+                self.output_layout[0],
+                self.output_layout[1],
+                dtype=self.output_layout[2],
+                device=partial.device,
+            )
+            if self.output is None
+            else self.output
+        )
+        if partial.is_cuda:
+            _launch(
+                _merge_variable_lse_kernel,
+                (self.rows, ly["my_heads"]),
+                (
+                    received,
+                    received_lse,
+                    partial,
+                    lse,
+                    output,
+                    received.stride(0),
+                    received.stride(1),
+                    received_lse.stride(0),
+                    received_lse.stride(1),
+                    partial.stride(0),
+                    partial.stride(1),
+                    lse.stride(0),
+                    output.stride(0),
+                    output.stride(1),
+                ),
+                MY_OFFSET=ly["my_offset"],
+                P0=ly["p0"],
+                P1=ly["p1"],
+                SRC0_SLOT=ly["src0_slot"],
+                SRC1_SLOT=ly["src1_slot"],
+                DIM=self.dim,
+                num_warps=4,
+            )
+        else:
+            my_o, my_h = ly["my_offset"], ly["my_heads"]
+            p0, p1 = ly["p0"], ly["p1"]
+            s0, s1 = ly["src0_slot"], ly["src1_slot"]
+            own_lse = lse[:, my_o : my_o + my_h]
+            lse0 = received_lse[p0, :, s0 : s0 + my_h]
+            lse1 = received_lse[p1, :, s1 : s1 + my_h]
+            largest = torch.maximum(own_lse, torch.maximum(lse0, lse1))
+            base = torch.where(largest > -float("inf"), largest, torch.zeros_like(largest))
+            w_own = torch.exp(own_lse - base)
+            w0 = torch.exp(lse0 - base)
+            w1 = torch.exp(lse1 - base)
+            total = w_own + w0 + w1
+            v_own = partial[:, my_o : my_o + my_h, :].float()
+            v0 = received[p0, :, s0 * self.dim : (s0 + my_h) * self.dim].reshape(self.rows, my_h, self.dim).float()
+            v1 = received[p1, :, s1 * self.dim : (s1 + my_h) * self.dim].reshape(self.rows, my_h, self.dim).float()
+            combined = (
+                torch.where(w_own.unsqueeze(-1) > 0, w_own.unsqueeze(-1) * v_own, 0.0)
+                + torch.where(w0.unsqueeze(-1) > 0, w0.unsqueeze(-1) * v0, 0.0)
+                + torch.where(w1.unsqueeze(-1) > 0, w1.unsqueeze(-1) * v1, 0.0)
+            )
+            res = torch.where(total.unsqueeze(-1) > 0, combined / total.unsqueeze(-1), 0.0)
+            output.copy_(res.to(output.dtype))
+        return output

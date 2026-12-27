@@ -101,3 +101,12 @@ def tp6_phase_variant(rank: int, world_size: int) -> str | None:
 def append_phase_variant(base: str, rank: int, world_size: int) -> str:
     tag = tp6_phase_variant(rank, world_size)
     return base if tag is None else f"{base}.{tag}"
+
+
+def align_dcp_context(context: int, page_tokens: int) -> int:
+    """Round ``context`` down to the largest multiple of ``page_tokens``."""
+    if type(context) is not int or context <= 0:
+        raise ValueError(f"context must be a positive integer, got {context!r}")
+    if type(page_tokens) is not int or page_tokens <= 0:
+        raise ValueError(f"page_tokens must be a positive integer, got {page_tokens!r}")
+    return (context // page_tokens) * page_tokens

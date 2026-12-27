@@ -817,6 +817,7 @@ class DecoderScratch:
         dense_intermediate_size: int = DEFAULT_DENSE_INTERMEDIATE_SIZE,
         loop_swa_window: int = LOOP_SWA_WINDOW,
         logit_rows: int | None = None,
+        dcp_degree: int = 1,
         empty: bool = False,
     ) -> DecoderScratch:
         if type(sample_rows) is not int or not 0 < sample_rows <= tokens:
@@ -844,6 +845,7 @@ class DecoderScratch:
             loop_swa_window=loop_swa_window,
             has_indexer=True,
             has_swa=True,
+            dcp_degree=dcp_degree,
             empty=empty,
         )
         dense = MLPScratch.allocate(tokens, HIDDEN_SIZE, local_dense, device)
@@ -959,6 +961,7 @@ class PreparedGlm54Stack:
         record_swa: bool = False,
         verification_width: int = 1,
         memory_capacity: torch.Tensor | None = None,
+        dcp=None,
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 stack mode must be 'decode' or 'prefill', got {mode!r}")
@@ -991,9 +994,11 @@ class PreparedGlm54Stack:
         if metadata.sample_indices.shape != scratch.hidden.shape[:1]:
             raise ValueError("GLM-5.4 sample indices and hidden-output capacities differ")
 
+        dcp_degree = 1 if dcp is None else int(dcp.degree)
         blocks_per_page, _, _ = resolve_page_geometry(
             page_tokens,
             loop_swa_window=text.loop_swa_window,
+            dcp_degree=dcp_degree,
         )
         first_loop_state = state.layers[text.loop_start_layer].loop
         if first_loop_state is None:
@@ -1164,6 +1169,8 @@ class PreparedGlm54Stack:
                 num_valid_tokens=metadata.indexed.num_tokens,
                 steering=layer_steering,
                 world_size=weights.shard.world_size,
+                dcp=dcp,
+                layer_index=index,
             )
             self.layers.append(layer)
             if self.loop_start <= index < self.loop_end:

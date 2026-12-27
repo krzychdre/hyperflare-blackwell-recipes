@@ -72,6 +72,7 @@ class MTPScratch:
         *,
         page_tokens: int = PAGE_RECORDS,
         moe: bool = True,
+        dcp_degree: int = 1,
         empty: bool = False,
     ) -> MTPScratch:
         if world_size not in SUPPORTED_WORLD_SIZES:
@@ -101,6 +102,7 @@ class MTPScratch:
                 page_tokens=page_tokens,
                 has_indexer=True,
                 has_swa=False,
+                dcp_degree=dcp_degree,
                 empty=empty,
             ),
             moe=MoeScratch.allocate(tokens, world_size, device) if moe else None,
@@ -208,6 +210,7 @@ class DraftMetadata:
         page_tokens: int = PAGE_RECORDS,
         mrope_delta: torch.Tensor | None = None,
         mrope_positions: torch.Tensor | None = None,
+        dcp_shards=None,
     ) -> DraftMetadata:
         metadata = cls(
             int(lengths.numel()) * capacity,
@@ -227,6 +230,7 @@ class DraftMetadata:
             state_rows=state_rows,
             mrope_delta=mrope_delta,
             mrope_positions=mrope_positions,
+            dcp_shards=dcp_shards,
         )
         return metadata
 
@@ -243,6 +247,7 @@ class DraftMetadata:
         state_rows: torch.Tensor,
         mrope_delta: torch.Tensor | None = None,
         mrope_positions: torch.Tensor | None = None,
+        dcp_shards=None,
     ) -> None:
         """Populate packed draft tokens, hidden states, positions, MRoPE coordinates, and cache slots."""
         m = self.indexed
@@ -300,10 +305,13 @@ class DraftMetadata:
             m.mrope_positions.copy_(mrope_1d.unsqueeze(0).expand(3, -1))
 
         m.block_table.copy_(tables[safe_slots])
-        col = (position // self.page_tokens).clamp(0, blocks - 1)
-        page = m.block_table[row, col].to(torch.int64)
-        live = active & (position >= 0) & (page >= 0)
-        m.token_slots.copy_(torch.where(live, page * self.page_tokens + (position % self.page_tokens), -1))
+        if dcp_shards is not None and dcp_shards.world > 1:
+            m.token_slots.copy_(dcp_shards.token_slots(resolved_pos, m.block_table, m.requests))
+        else:
+            col = (position // self.page_tokens).clamp(0, blocks - 1)
+            page = m.block_table[row, col].to(torch.int64)
+            live = active & (position >= 0) & (page >= 0)
+            m.token_slots.copy_(torch.where(live, page * self.page_tokens + (position % self.page_tokens), -1))
 
 
 def _draft_inputs(
@@ -376,6 +384,7 @@ class PreparedGlm54MTP:
         position_axes: int = 3,
         inv_freq: torch.Tensor | None = None,
         mask_position_zero: bool = True,
+        dcp=None,
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 MTP mode must be 'decode' or 'prefill', got {mode!r}")
@@ -435,6 +444,7 @@ class PreparedGlm54MTP:
                 device,
                 page_tokens=page_tokens,
                 moe=not cache_only,
+                dcp_degree=1 if dcp is None else int(dcp.degree),
             )
         self.scratch: MTPScratch | None = scratch
         self.embedded: torch.Tensor | None = scratch.embedded
@@ -487,6 +497,8 @@ class PreparedGlm54MTP:
             cache_only=cache_only,
             position_axes=position_axes,
             inv_freq=inv_freq,
+            dcp=dcp,
+            layer_index=text_config.num_hidden_layers,
         )
 
         self.fused_attention_reduce = False

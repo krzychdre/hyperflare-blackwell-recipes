@@ -41,13 +41,17 @@ def resolve_page_geometry(
     page_tokens: int,
     *,
     loop_swa_window: int = LOOP_SWA_WINDOW,
+    dcp_degree: int = 1,
 ) -> tuple[int, int, int]:
     """Validate logical page size and return ``(blocks_per_page, swa_pages_per_slot, swa_blocks_per_slot)``."""
-    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_RECORDS != 0:
-        raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {PAGE_RECORDS}, got {page_tokens!r}")
+    if type(dcp_degree) is not int or dcp_degree <= 0:
+        raise ValueError(f"GLM-5.4 dcp_degree must be a positive integer, got {dcp_degree!r}")
+    unit = PAGE_RECORDS * dcp_degree
+    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % unit != 0:
+        raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {unit}, got {page_tokens!r}")
     if type(loop_swa_window) is not int or loop_swa_window <= 0:
         raise ValueError(f"GLM-5.4 loop_swa_window must be a positive integer, got {loop_swa_window!r}")
-    blocks_per_page = page_tokens // PAGE_RECORDS
+    blocks_per_page = (page_tokens // dcp_degree) // PAGE_RECORDS
     swa_pages_per_slot = max(1, math.ceil(loop_swa_window / page_tokens))
     swa_blocks_per_slot = swa_pages_per_slot * blocks_per_page
     return blocks_per_page, swa_pages_per_slot, swa_blocks_per_slot
@@ -59,6 +63,7 @@ def continuation_layout(
     page_tokens: int = DEFAULT_PAGE_TOKENS,
     mtp: bool = False,
     paged_swa: bool = False,
+    dcp_degree: int = 1,
 ) -> StateLayout:
     """Build the per-request continuation byte layout for GLM-5.4.
 
@@ -78,6 +83,7 @@ def continuation_layout(
     blocks_per_page, _, _ = resolve_page_geometry(
         page_tokens,
         loop_swa_window=text.loop_swa_window,
+        dcp_degree=dcp_degree,
     )
     latent_page_shape = (
         (PAGE_RECORDS, LATENT_RECORD_BYTES)
@@ -225,6 +231,7 @@ class MLAState:
         loop_pages: int | None = None,
         loop_slots: int | None = None,
         loop_window_tokens: int = LOOP_SWA_WINDOW,
+        dcp_degree: int = 1,
     ) -> MLAState:
         if type(pages) is not int or pages <= 0:
             raise ValueError(f"GLM-5.4 MLA state requires positive page capacity, got {pages!r}")
@@ -233,13 +240,14 @@ class MLAState:
         blocks_per_page, _, _ = resolve_page_geometry(
             page_tokens,
             loop_swa_window=loop_window_tokens,
+            dcp_degree=dcp_degree,
         )
         cache = torch.zeros(
             (pages * blocks_per_page, PAGE_RECORDS, LATENT_RECORD_BYTES),
             dtype=torch.uint8,
             device=device,
         )
-        index = IndexState.allocate(pages, device, page_tokens=page_tokens) if full_indexer else None
+        index = IndexState.allocate(pages, device, page_tokens=page_tokens, dcp_degree=dcp_degree) if full_indexer else None
         if loop_slots is not None:
             loop = LoopMLAState.allocate_ring(loop_slots, device, window_tokens=loop_window_tokens)
         elif loop_pages is not None:

@@ -68,10 +68,19 @@ from ignition.progress import phase
 
 from .batch import BatchInputs, PreparedBatch
 from .contract import PAGE_RECORDS, prepare as prepare_contract
+from .dcp import (
+    DCP_SLICE_ROWS,
+    DCP_TOPK_MAX_ROWS,
+    DCPShards,
+    Glm54DCPContext,
+    ProcessGroupCloser,
+    align_dcp_context,
+)
 from .frontend import chat_template_asset
 from .generation import PreparedGeneration
+from .indexer import INDEX_TOPK
 from .maintenance import PreparedMaintenance
-from .mla import _projection_activation_mode
+from .mla import ABSORBED_HEAD_DIM, KV_LORA_RANK, _projection_activation_mode
 from .model import Glm54Config, Glm54VisionModel
 from .moe import SUPPORTED_WORLD_SIZES
 from .pool import ContinuationPool, page_bytes
@@ -218,6 +227,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.paged_swa
 
     @property
+    def dcp_degree(self) -> int:
+        return self.parameters.dcp_degree
+
+    @property
     def vocabulary_parallel_sampling(self) -> bool:
         return self.parameters.vocabulary_parallel_sampling
 
@@ -304,12 +317,22 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("vocabulary-parallel sampling requires positive learned draft depth")
             if len(self.devices) < 2:
                 raise ValueError("vocabulary-parallel sampling requires world_size > 1")
+        if self.dcp_degree == 3:
+            if len(self.devices) != 6:
+                raise ValueError("--dcp-degree 3 requires GLM-5.4 TP6 (6 GPUs)")
+            if self.paged_swa:
+                raise ValueError("--dcp-degree 3 does not support --paged-swa")
+            if spans_hosts:
+                raise ValueError("--dcp-degree 3 is only supported on single-host TP6")
 
         for name in ("context", "prefill_chunk_size", "max_active", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
                 raise TypeError(f"{name} must be an integer")
-        if not self.page_tokens <= self.context <= 1_048_576 or self.context % self.page_tokens:
-            raise ValueError(f"GLM-5.4 context must be {self.page_tokens}-aligned in [{self.page_tokens},1048576]")
+        max_context = align_dcp_context(1_048_576, self.page_tokens)
+        if not self.page_tokens <= self.context <= max_context or self.context % self.page_tokens:
+            raise ValueError(
+                f"GLM-5.4 context must be {self.page_tokens}-aligned in [{self.page_tokens},{max_context}]"
+            )
         if not 64 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 64:
             raise ValueError("prefill chunk size must be 64-aligned in [64,context]")
         request_capacity(self.max_active)
@@ -363,8 +386,8 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def page_tokens(self) -> int:
-        """Logical tokens per replicated rank-local KV page."""
-        return PAGE_RECORDS
+        """Logical tokens per KV page (64 for DCP=1, 192 for DCP=3)."""
+        return PAGE_RECORDS * self.dcp_degree
 
     @property
     def page_capacity(self) -> int:
@@ -378,9 +401,10 @@ class PreparationConfig(BasePreparationConfig):
         """Pages held while tuning and measuring graphs; final pools grow or replace them before capture."""
         if self.pages is not None:
             return self.pages
+        chunk_pages = (self.prefill_chunk_size + self.page_tokens - 1) // self.page_tokens
         return min(
             self.page_capacity,
-            self.prefill_chunk_size // self.page_tokens + 2 * self.request_capacity,
+            chunk_pages + 2 * self.request_capacity,
         )
 
     @property
@@ -616,13 +640,17 @@ def prepare_rank(
 
     # GLM-5.4 attention, indexer, batch metadata, and stack operate on replicated 64-record KV planes.
     page_tokens = config.page_tokens
+    dcp_degree = config.dcp_degree
     virtual_pages = None
     collective = prefill_collective = vocabulary_collective = None
     sampling_collective = logprob_collective = None
+    dcp_context: Glm54DCPContext | None = None
+    dcp_cleanup: list[object] = []
     scoring = None
 
     def rank_resources():
         host_embedding = weights.host_embedding_owner
+        dcp_items = dcp_context.close_resources() if dcp_context is not None else tuple(dcp_cleanup)
         return (
             scoring,
             *tiered.close_resources(),
@@ -632,6 +660,7 @@ def prepare_rank(
             sampling_collective,
             logprob_collective,
             vocabulary_collective,
+            *dcp_items,
             collective,
         )
 
@@ -642,6 +671,7 @@ def prepare_rank(
                 page_tokens=page_tokens,
                 mtp=config.mtp,
                 paged_swa=config.paged_swa,
+                dcp_degree=dcp_degree,
             )
             # Native loading sizes a core's continuation rows and KV pages from the serving host's
             # memory within their virtual extents. A core backs only preparation rows and pages.
@@ -659,6 +689,7 @@ def prepare_rank(
                 page_tokens=page_tokens,
                 mtp=config.mtp,
                 paged_swa=config.paged_swa,
+                dcp_degree=dcp_degree,
             )
             total_device_bytes = torch.cuda.mem_get_info(device)[1]
             max_cache_pages = minimum_across_ranks(total_device_bytes // per_page_bytes, group)
@@ -675,6 +706,7 @@ def prepare_rank(
                 page_tokens=page_tokens,
                 mtp=config.mtp,
                 paged_swa=config.paged_swa,
+                dcp_degree=dcp_degree,
                 storage=core_storage,
                 maximum_pages=max_cache_pages,
                 maximum_rows=max_state_rows if core_storage is not None else None,
@@ -809,7 +841,88 @@ def prepare_rank(
                             columns=512 * shard.world_size,
                             ipc=ipc,
                         )
-            # PCIeSmP2PAllGather records into CUDA graphs only inside its capture() context.
+            if dcp_degree > 1 and group is not None:
+                import torch.distributed as _dist
+                from b12x.comm.pcie.pcie_dcp_topk import PCIeDCPTopKOwnerExchange
+
+                if coordinator is None or not hasattr(coordinator, "register_group"):
+                    raise RuntimeError(
+                        "GLM-5.4 subgroup DCP requires CollectivePreparation.register_group on coordinator"
+                    )
+                if core_storage is not None and not hasattr(core_storage.peer_storage, "for_group"):
+                    raise RuntimeError(
+                        "GLM-5.4 subgroup DCP requires PeerStorage.for_group on core_storage.peer_storage"
+                    )
+                dcp_group = None
+                subgroup_closer = ProcessGroupCloser()
+                dcp_cleanup.append(subgroup_closer)
+                my_subgroup = shard.rank // dcp_degree
+                pg_backend = _dist.get_backend(group)
+                group_ranks = (
+                    list(_dist.get_process_group_ranks(group))
+                    if hasattr(_dist, "get_process_group_ranks")
+                    else list(range(shard.world_size))
+                )
+                non_member = getattr(getattr(_dist, "GroupMember", None), "NON_GROUP_MEMBER", None)
+                for g_idx in range(shard.world_size // dcp_degree):
+                    sub_ranks = group_ranks[g_idx * dcp_degree : (g_idx + 1) * dcp_degree]
+                    pg = _dist.new_group(ranks=sub_ranks, backend=pg_backend)
+                    if g_idx == my_subgroup:
+                        if pg is not None and (non_member is None or pg != non_member):
+                            subgroup_closer.add(pg)
+                        dcp_group = pg
+                        coordinator.register_group(tuple(sub_ranks), pg)
+                assert dcp_group is not None
+                dcp_ipc = None if core_storage is None else core_storage.peer_storage.for_group(dcp_group)
+                dcp_topk_max_rows = min(config.token_capacity, max(decode_rows, DCP_TOPK_MAX_ROWS))
+                dcp_topk_2048 = PCIeDCPTopKOwnerExchange.from_exchange_group(
+                    exchange_group=dcp_group,
+                    device=device,
+                    max_rows=dcp_topk_max_rows,
+                    topk=INDEX_TOPK,
+                    stream_affine=False,
+                    ipc=dcp_ipc,
+                )
+                dcp_cleanup.append(dcp_topk_2048)
+                dcp_topk_owner_rows = -(-dcp_topk_max_rows // dcp_degree)
+                dcp_topk_allgather = create_sm_all_gather_runtime(
+                    dcp_group,
+                    device,
+                    max_bytes=dcp_degree * dcp_topk_owner_rows * INDEX_TOPK * 4,
+                    ipc=dcp_ipc,
+                    block_limit=16,
+                    stream_affine=False,
+                )
+                dcp_cleanup.append(dcp_topk_allgather)
+                max_slice = min(config.token_capacity, DCP_SLICE_ROWS)
+                q_gather_bytes = dcp_degree * max_slice * 16 * ABSORBED_HEAD_DIM * 2
+                lse_gather_bytes = dcp_degree * max_slice * 24 * (KV_LORA_RANK + 2) * 2
+                dcp_head_allgather = create_sm_all_gather_runtime(
+                    dcp_group,
+                    device,
+                    max_bytes=max(q_gather_bytes, lse_gather_bytes),
+                    ipc=dcp_ipc,
+                    stream_affine=False,
+                )
+                dcp_cleanup.append(dcp_head_allgather)
+                dcp_context = Glm54DCPContext(
+                    shards=DCPShards.on(
+                        shard.rank % dcp_degree,
+                        dcp_degree,
+                        device,
+                        global_rank=shard.rank,
+                        tp_world=shard.world_size,
+                    ),
+                    subgroup_index=my_subgroup,
+                    topk_2048=dcp_topk_2048,
+                    topk_allgather=dcp_topk_allgather,
+                    head_allgather=dcp_head_allgather,
+                    coordinator=coordinator,
+                    subgroup_closer=subgroup_closer,
+                )
+            dcp_shards = None if dcp_context is None else dcp_context.shards
+
+            # PCIeSmP2PAllGather and DCP subgroup runtimes record into CUDA graphs only inside capture().
             capture_collectives = (
                 _CaptureCollectives(
                     collective,
@@ -817,8 +930,9 @@ def prepare_rank(
                     vocabulary_collective,
                     sampling_collective,
                     logprob_collective,
+                    *(dcp_context.capture_collectives() if dcp_context is not None else ()),
                 )
-                if shard.world_size == 6 or use_vp_sampling
+                if shard.world_size == 6 or use_vp_sampling or dcp_context is not None
                 else collective
             )
 
@@ -851,6 +965,9 @@ def prepare_rank(
             if use_vp_sampling:
                 tuning_payload["vocabulary_parallel_sampling"] = True
                 forward_namespace["vocabulary_parallel_sampling"] = True
+            if dcp_degree > 1:
+                tuning_payload["dcp_degree"] = dcp_degree
+                forward_namespace["dcp_degree"] = dcp_degree
             tuning_identity = hashlib.sha256(
                 json.dumps(tuning_payload, sort_keys=True).encode()
             ).hexdigest()
@@ -928,6 +1045,7 @@ def prepare_rank(
                 vocab_size=vocab_size,
                 dense_intermediate_size=text_config.intermediate_size,
                 loop_swa_window=text_config.loop_swa_window,
+                dcp_degree=dcp_degree,
             )
             decoder_storage = DecoderScratch.allocate(
                 decode_rows,
@@ -940,6 +1058,7 @@ def prepare_rank(
                 vocab_size=vocab_size,
                 dense_intermediate_size=text_config.intermediate_size,
                 loop_swa_window=text_config.loop_swa_window,
+                dcp_degree=dcp_degree,
             )
 
             speculation = None
@@ -965,6 +1084,7 @@ def prepare_rank(
                     sampling_runtime=sampling_collective,
                     logprob_runtime=logprob_collective,
                     sampling_defaults=RECIPE.sampling_defaults,
+                    dcp=dcp_context,
                 )
                 buffers["draft_page_tables"] = speculation.draft_tables
                 forward_inputs += ("draft_page_tables",)
@@ -1111,6 +1231,7 @@ def prepare_rank(
                                 vision=vision_state if mode == "prefill" else None,
                                 sample=sample,
                                 memory_capacity=pool.memory_capacity,
+                                dcp=dcp_context,
                             )
                             batch = PreparedBatch(
                                 inputs,
@@ -1124,6 +1245,7 @@ def prepare_rank(
                                     if vision_state is not None and mode == "prefill"
                                     else None
                                 ),
+                                dcp_shards=dcp_shards,
                             )
                             forward = PreparedGeneration(
                                 decoders[name],
@@ -1466,6 +1588,7 @@ def prepare_rank(
             "online_mxfp8": config.online_mxfp8,
             "compress_expert_scales": config.compress_expert_scales,
             "vocabulary_parallel_sampling": use_vp_sampling,
+            "dcp_degree": dcp_degree,
         }
         if scoring is not None:
             memory_report.update(scoring.memory_report())
@@ -1483,7 +1606,7 @@ def prepare_rank(
         else:
             eos_token_ids = list(weights.config.eos_token_id)
 
-        cache_regions = pool.history_regions(buffers, replicated=True)
+        cache_regions = pool.history_regions(buffers, replicated=(dcp_degree == 1))
         buffers["request_pending_token"] = requests.pending_token
         server_config = {
             "identity": identity,
@@ -1549,6 +1672,7 @@ def prepare_rank(
             vocabulary_collective,
             sampling_collective,
             logprob_collective,
+            dcp_context,
             coordinator,
             speculation,
             vision_state,

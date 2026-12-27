@@ -159,8 +159,15 @@ def compute_token_slots(
     requests: torch.Tensor,
     *,
     page_tokens: int = DEFAULT_PAGE_TOKENS,
+    dcp_shards=None,
 ) -> torch.Tensor:
-    """Map logical positions to flat physical full-bank cache slots, with -1 for inactive rows."""
+    """Map logical positions to flat physical full-bank cache slots, with -1 for inactive/unowned rows."""
+    if dcp_shards is not None and dcp_shards.world > 1:
+        if page_tokens != dcp_shards.page_tokens:
+            raise ValueError(
+                f"GLM-5.4 DCP page_tokens ({page_tokens}) disagrees with dcp_shards ({dcp_shards.page_tokens})"
+            )
+        return dcp_shards.token_slots(positions, block_table, requests)
     if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_RECORDS != 0:
         raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {PAGE_RECORDS}, got {page_tokens!r}")
     live = positions >= 0
@@ -270,6 +277,7 @@ def pack_speculative_metadata(
     loop_swa_window: int = LOOP_SWA_WINDOW,
     paged_swa: bool = False,
     swa_blocks: int | None = None,
+    dcp_shards=None,
 ) -> DecoderMetadata:
     """Pack speculative target verification metadata for ``[batch, width]`` candidate tokens.
 
@@ -284,9 +292,11 @@ def pack_speculative_metadata(
         raise ValueError("speculative batch and verification width must be positive")
     tokens = batch * width
     device = candidates.device
+    dcp_degree = 1 if dcp_shards is None else int(dcp_shards.world)
     blocks_per_page, _, _ = resolve_page_geometry(
         page_tokens,
         loop_swa_window=loop_swa_window,
+        dcp_degree=dcp_degree,
     )
     capacity = inputs.request_state_rows.shape[0]
     active_bool = active.to(torch.bool)
@@ -313,7 +323,9 @@ def pack_speculative_metadata(
         mrope_1d = torch.where(live, pos + delta[row], -1)
     mrope_positions = mrope_1d.unsqueeze(0).expand(3, tokens).contiguous()
     requests = torch.where(live, row, 0).to(torch.int32)
-    token_slots = compute_token_slots(positions, pages, requests, page_tokens=page_tokens)
+    token_slots = compute_token_slots(
+        positions, pages, requests, page_tokens=page_tokens, dcp_shards=dcp_shards
+    )
 
     if paged_swa:
         resolved_swa_blocks = pages.shape[1] if swa_blocks is None else swa_blocks
@@ -394,6 +406,7 @@ class PreparedBatch:
         paged_swa: bool | None = None,
         verification_width: int = 1,
         validate_prefill=None,
+        dcp_shards=None,
     ):
         rows = metadata.indexed.state_slots.numel()
         tokens = metadata.token_ids.numel()
@@ -443,9 +456,15 @@ class PreparedBatch:
             first_loop.window_tokens if (loop_swa_window is None and first_loop is not None)
             else (LOOP_SWA_WINDOW if loop_swa_window is None else loop_swa_window)
         )
+        dcp_degree = (
+            int(dcp_shards.world)
+            if dcp_shards is not None
+            else (int(getattr(pool, "dcp_degree", 1)) if pool is not None else 1)
+        )
         blocks_per_page, _, _ = resolve_page_geometry(
             resolved_page_tokens,
             loop_swa_window=resolved_window,
+            dcp_degree=dcp_degree,
         )
         blocks = inputs.page_tables.shape[1]
         swa_blocks = metadata.indexed.swa_block_table.shape[1]
@@ -493,6 +512,7 @@ class PreparedBatch:
         self.verification_width = verification_width
         self._has_steering = metadata.steering_scale is not None
         self.validate_prefill = validate_prefill
+        self.dcp_shards = dcp_shards
         self.token_state = PreparedTokenState(
             requests,
             metadata.token_ids,
@@ -640,6 +660,7 @@ class PreparedBatch:
                 loop_swa_window=self.loop_swa_window,
                 paged_swa=self.paged_swa,
                 swa_blocks=self.swa_blocks,
+                dcp_shards=self.dcp_shards,
             )
 
         raw_lengths = (
@@ -714,6 +735,7 @@ class PreparedBatch:
             pages,
             packed_requests,
             page_tokens=self.page_tokens,
+            dcp_shards=self.dcp_shards,
         )
         if self.paged_swa:
             swa_token_slots = token_slots

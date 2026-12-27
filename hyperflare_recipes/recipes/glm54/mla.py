@@ -16,6 +16,10 @@ from b12x.gemm.blockscaled import NVFP4LinearWeight
 from b12x.preparation import PreparedCall
 from flashinfer.triton.norm import rms_norm
 
+from hyperflare_recipes.components.head_exchange import (
+    PreparedVariableHeadGather,
+    PreparedVariableLseReduceScatter,
+)
 from hyperflare_recipes.components.linear import BatchedUnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.sparse_mla import PreparedGlmNsaLatentCacheWriter, PreparedSparseMLA
 from hyperflare_recipes.components.swa_slot_builder import PreparedSwaSlotBuilder
@@ -24,6 +28,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 
 from .contract import LATENT_RECORD_BYTES, LOOP_SWA_WINDOW, PAGE_RECORDS
+from .dcp import DCP_SLICE_ROWS, subgroup_head_widths
 from .indexer import (
     INDEX_HEAD_DIM,
     INDEX_K_NORM_EPS,
@@ -63,10 +68,13 @@ def _projection_activation_mode(weight) -> str:
     return "auto"
 
 
-def _validate_blocks_per_page(page_tokens: int) -> int:
-    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_RECORDS != 0:
-        raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {PAGE_RECORDS}, got {page_tokens!r}")
-    return page_tokens // PAGE_RECORDS
+def _validate_blocks_per_page(page_tokens: int, *, dcp_degree: int = 1) -> int:
+    if type(dcp_degree) is not int or dcp_degree <= 0:
+        raise ValueError(f"GLM-5.4 dcp_degree must be a positive integer, got {dcp_degree!r}")
+    unit = PAGE_RECORDS * dcp_degree
+    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % unit != 0:
+        raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {unit}, got {page_tokens!r}")
+    return (page_tokens // dcp_degree) // PAGE_RECORDS
 
 
 @dataclass(frozen=True)
@@ -105,6 +113,7 @@ class MLAScratch:
         loop_swa_window: int = LOOP_SWA_WINDOW,
         has_indexer: bool = True,
         has_swa: bool = True,
+        dcp_degree: int = 1,
         empty: bool = False,
     ) -> MLAScratch:
         if type(tokens) is not int or tokens <= 0:
@@ -117,7 +126,7 @@ class MLAScratch:
             raise ValueError(f"GLM-5.4 MLA scratch requires positive block capacity, got {blocks!r}")
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 MLA scratch requires mode 'decode' or 'prefill', got {mode!r}")
-        _validate_blocks_per_page(page_tokens)
+        _validate_blocks_per_page(page_tokens, dcp_degree=dcp_degree)
 
         alloc = torch.empty if empty else torch.zeros
 
@@ -126,7 +135,9 @@ class MLAScratch:
 
         projected = buf(tokens, QKV_A_WIDTH)
         index = (
-            IndexScratch.allocate(tokens, blocks, mode, device, page_tokens=page_tokens, empty=empty)
+            IndexScratch.allocate(
+                tokens, blocks, mode, device, page_tokens=page_tokens, dcp_degree=dcp_degree, empty=empty
+            )
             if has_indexer
             else None
         )
@@ -334,6 +345,8 @@ class PreparedGlm54MLA:
         mrope_section: tuple[int, int, int] | None = None,
         rope_theta: float | None = None,
         inv_freq: torch.Tensor | None = None,
+        dcp=None,
+        layer_index: int | None = None,
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 MLA mode must be 'decode' or 'prefill', got {mode!r}")
@@ -342,7 +355,8 @@ class PreparedGlm54MLA:
         if dual_bank and cache_only:
             raise ValueError("GLM-5.4 MLA cannot combine dual_bank=True with cache_only=True")
 
-        blocks_per_page = _validate_blocks_per_page(page_tokens)
+        dcp_degree = 1 if dcp is None else int(dcp.degree)
+        blocks_per_page = _validate_blocks_per_page(page_tokens, dcp_degree=dcp_degree)
         rows = int(scratch.query.shape[0])
         heads = int(weights["kv_b_proj"].shape[0])
         scratch = scratch.for_heads(heads)
@@ -429,6 +443,16 @@ class PreparedGlm54MLA:
         self.device = device
         self.page_tokens = page_tokens
         self.blocks_per_page = blocks_per_page
+        self.dcp = dcp
+        self.layer_index = layer_index
+        self.dcp_head_widths: tuple[int, ...] | None = None
+        self.dcp_total_heads: int = heads
+        self.dcp_slice_rows: int = rows
+        self.dcp_q_gather: PreparedVariableHeadGather | None = None
+        self.dcp_lse_combine: PreparedVariableLseReduceScatter | None = None
+        self._dcp_q_buf: torch.Tensor | None = None
+        self._dcp_partial_buf: torch.Tensor | None = None
+        self._dcp_lse_buf: torch.Tensor | None = None
         self.dual_bank = bool(dual_bank)
         self.cache_only = bool(cache_only)
         self._extra_page_size = extra_page_size
@@ -666,6 +690,59 @@ class PreparedGlm54MLA:
                 mrope_section=resolved_section,
                 rope_theta=resolved_theta,
                 inv_freq=self.inv_freq,
+                dcp=dcp,
+            )
+
+        if dcp is not None:
+            resolved_layer = getattr(module, "layer_idx", None) if layer_index is None else layer_index
+            if resolved_layer is None:
+                raise ValueError("DCP-enabled GLM-5.4 MLA requires layer_index")
+            self.layer_index = int(resolved_layer)
+            self.dcp_head_widths = subgroup_head_widths(
+                dcp.tp_world, self.layer_index, dcp.global_rank, dcp.degree
+            )
+            if self.dcp_head_widths[dcp.shards.rank] != self.heads:
+                raise ValueError(
+                    f"GLM-5.4 DCP subgroup head width {self.dcp_head_widths[dcp.shards.rank]} "
+                    f"disagrees with loaded kv_b_proj heads {self.heads} at layer {self.layer_index}"
+                )
+            self.dcp_total_heads = sum(self.dcp_head_widths)
+            self.dcp_slice_rows = min(rows, DCP_SLICE_ROWS)
+            self._dcp_q_buf = torch.zeros(
+                (self.dcp_slice_rows, self.dcp_total_heads, ABSORBED_HEAD_DIM),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            self._dcp_partial_buf = torch.zeros(
+                (self.dcp_slice_rows, self.dcp_total_heads, KV_LORA_RANK),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            self._dcp_lse_buf = torch.zeros(
+                (self.dcp_slice_rows, self.dcp_total_heads),
+                dtype=torch.float32,
+                device=device,
+            )
+            self.dcp_q_gather = PreparedVariableHeadGather(
+                scratch.absorbed_query[: self.dcp_slice_rows],
+                self._dcp_q_buf,
+                head_widths=self.dcp_head_widths,
+                my_rank=dcp.shards.rank,
+                runtime=dcp.head_allgather,
+                session=session,
+                coordinator=dcp.coordinator,
+                name=f"{name}.dcp_q",
+            )
+            self.dcp_lse_combine = PreparedVariableLseReduceScatter(
+                self._dcp_partial_buf,
+                self._dcp_lse_buf,
+                scratch.attended[: self.dcp_slice_rows],
+                head_widths=self.dcp_head_widths,
+                my_rank=dcp.shards.rank,
+                runtime=dcp.head_allgather,
+                session=session,
+                coordinator=dcp.coordinator,
+                name=f"{name}.dcp_lse",
             )
 
         self.attention, self.swa_slot_builder = self._init_attention(
@@ -695,14 +772,24 @@ class PreparedGlm54MLA:
     ) -> tuple[PreparedSparseMLA, PreparedSwaSlotBuilder | None]:
         max_kv_rows = max(state.cache.shape[0], self.blocks_per_page * (max_cache_pages or 0)) * PAGE_RECORDS
         sparse_mode = "decode" if self.mode == "decode" else "extend"
+        use_dcp = self.dcp is not None
+        attn_heads = self.dcp_total_heads if use_dcp else self.heads
+        attn_rows = self.dcp_slice_rows if use_dcp else self.rows
+        q_in = self._dcp_q_buf if use_dcp else scratch.absorbed_query
+        out_in = self._dcp_partial_buf if use_dcp else scratch.attended
+        lse_in = self._dcp_lse_buf if use_dcp else None
+        sel_in = scratch.selected_indices[:attn_rows] if use_dcp else scratch.selected_indices
+        vis_in = scratch.visible[:attn_rows] if use_dcp else scratch.visible
+        sel_len_in = scratch.selected_lengths[:attn_rows] if use_dcp else scratch.selected_lengths
+        lse_kwargs = dict(return_lse=True, lse_scale="natural") if use_dcp else {}
         if not dual_bank:
             caps = sparse_mla.Caps(
                 device=self.device,
-                num_q_heads=self.heads,
-                max_q_rows=self.rows,
+                num_q_heads=attn_heads,
+                max_q_rows=attn_rows,
                 max_width=INDEX_TOPK,
                 softmax_scale=self.module.scaling,
-                max_batch=self.rows,
+                max_batch=attn_rows,
                 max_kv_rows=max_kv_rows,
                 kv_dtype=torch.uint8,
                 head_dim=ABSORBED_HEAD_DIM,
@@ -712,18 +799,20 @@ class PreparedGlm54MLA:
                 cache_record_bytes=LATENT_RECORD_BYTES,
                 has_extra_cache=False,
                 mode=sparse_mode,
+                **lse_kwargs,
             )
             attention = PreparedSparseMLA(
-                scratch.absorbed_query,
+                q_in,
                 state.cache,
-                scratch.selected_indices,
-                scratch.visible,
-                scratch.selected_lengths,
-                scratch.attended,
+                sel_in,
+                vis_in,
+                sel_len_in,
+                out_in,
                 caps=caps,
                 session=session,
                 name=f"{name}.attention",
                 workspace=workspace,
+                lse=lse_in,
             )
             return attention, None
 
@@ -731,13 +820,15 @@ class PreparedGlm54MLA:
         assert scratch.swa_selected_indices is not None and scratch.swa_selected_lengths is not None
         window_tokens = int(state.loop.window_tokens)
         extra_page_size = self._extra_page_size
+        swa_sel_in = scratch.swa_selected_indices[:attn_rows] if use_dcp else scratch.swa_selected_indices
+        swa_len_in = scratch.swa_selected_lengths[:attn_rows] if use_dcp else scratch.swa_selected_lengths
         caps = sparse_mla.Caps(
             device=self.device,
-            num_q_heads=self.heads,
-            max_q_rows=self.rows,
+            num_q_heads=attn_heads,
+            max_q_rows=attn_rows,
             max_width=INDEX_TOPK,
             softmax_scale=self.module.scaling,
-            max_batch=self.rows,
+            max_batch=attn_rows,
             max_kv_rows=max_kv_rows,
             kv_dtype=torch.uint8,
             head_dim=ABSORBED_HEAD_DIM,
@@ -749,21 +840,23 @@ class PreparedGlm54MLA:
             max_extra_width=window_tokens,
             extra_page_size=extra_page_size,
             mode=sparse_mode,
+            **lse_kwargs,
         )
         attention = PreparedSparseMLA(
-            scratch.absorbed_query,
+            q_in,
             state.cache,
-            scratch.selected_indices,
-            scratch.visible,
-            scratch.selected_lengths,
-            scratch.attended,
+            sel_in,
+            vis_in,
+            sel_len_in,
+            out_in,
             caps=caps,
             session=session,
             name=f"{name}.attention",
             workspace=workspace,
+            lse=lse_in,
             extra_cache=state.loop.cache,
-            extra_selected=scratch.swa_selected_indices,
-            extra_selected_lengths=scratch.swa_selected_lengths,
+            extra_selected=swa_sel_in,
+            extra_selected_lengths=swa_len_in,
         )
         builder = (
             swa_slot_builder
@@ -841,6 +934,16 @@ class PreparedGlm54MLA:
         view.device = self.device
         view.page_tokens = self.page_tokens
         view.blocks_per_page = self.blocks_per_page
+        view.dcp = self.dcp
+        view.layer_index = self.layer_index
+        view.dcp_head_widths = self.dcp_head_widths
+        view.dcp_total_heads = self.dcp_total_heads
+        view.dcp_slice_rows = self.dcp_slice_rows
+        view.dcp_q_gather = self.dcp_q_gather
+        view.dcp_lse_combine = self.dcp_lse_combine
+        view._dcp_q_buf = self._dcp_q_buf
+        view._dcp_partial_buf = self._dcp_partial_buf
+        view._dcp_lse_buf = self._dcp_lse_buf
         view.dual_bank = True
         view.cache_only = False
         view._extra_page_size = extra_page_size
@@ -946,10 +1049,17 @@ class PreparedGlm54MLA:
             self._absorb_key_projection.functional(session=session)
         if self.attention is not None:
             self.attention.functional(session=session)
+        if self.dcp_q_gather is not None:
+            self.dcp_q_gather.functional(session=session)
+        if self.dcp_lse_combine is not None:
+            self.dcp_lse_combine.functional(session=session)
         if self.swa_slot_builder is not None:
             self.swa_slot_builder.functional()
         self.scratch = None
         self.metadata = None
+        self._dcp_q_buf = None
+        self._dcp_partial_buf = None
+        self._dcp_lse_buf = None
         self._functional = True
         return self
 
@@ -1159,9 +1269,24 @@ class PreparedGlm54MLA:
                 topk_indices, selected_lengths = prev_topk_indices, prev_selected_lengths
                 swa_indices = swa_lengths = None
 
-            visible = (metadata.positions + 1).clamp_min(0).to(torch.int32)
+            visible = (
+                self.dcp.shards.local_tokens(metadata.positions + 1)
+                if self.dcp is not None
+                else (metadata.positions + 1).clamp_min(0).to(torch.int32)
+            )
             assert self.attention is not None and self.value_expansion is not None
-            if self.attention.output is None and not self.attention.return_lse:
+            if self.dcp is not None:
+                attended = self._attend_dcp_functional(
+                    absorbed_query,
+                    topk_indices,
+                    visible,
+                    selected_lengths,
+                    resolved_extra_cache=resolved_extra_cache,
+                    swa_indices=swa_indices,
+                    swa_lengths=swa_lengths,
+                )
+                expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1)
+            elif self.attention.output is None and not self.attention.return_lse:
                 if self.dual_bank:
                     expanded = self.attention.attend_and_expand(
                         absorbed_query,
@@ -1294,6 +1419,26 @@ class PreparedGlm54MLA:
                 s.selected_lengths.copy_(prev_selected_lengths)
             topk_indices, selected_lengths = s.selected_indices, s.selected_lengths
 
+        if self.dcp is not None:
+            visible = self.dcp.shards.local_tokens(metadata.positions + 1)
+            s.visible.copy_(visible)
+            assert self.attention is not None and self.value_expansion is not None
+            attended = self._attend_dcp_bound(
+                s.absorbed_query,
+                topk_indices,
+                s.visible,
+                selected_lengths,
+                swa_indices=s.swa_selected_indices if self.dual_bank else None,
+                swa_lengths=s.swa_selected_lengths if self.dual_bank else None,
+            )
+            if attended is not s.attended:
+                s.attended.copy_(attended)
+            expanded = self.value_expansion(s.attended.transpose(0, 1)).transpose(0, 1)
+            if expanded is not s.expanded:
+                s.expanded.copy_(expanded)
+            output = self.projections["o_proj"](s.expanded.view(rows, self.heads * V_HEAD_DIM))
+            return output, topk_indices, selected_lengths
+
         s.visible.copy_((metadata.positions + 1).clamp_min(0).to(torch.int32))
         assert self.attention is not None and self.value_expansion is not None
         attended = self.attention()
@@ -1302,6 +1447,156 @@ class PreparedGlm54MLA:
             s.expanded.copy_(expanded)
         output = self.projections["o_proj"](s.expanded.view(rows, self.heads * V_HEAD_DIM))
         return output, topk_indices, selected_lengths
+
+    def _attend_dcp_functional(
+        self,
+        absorbed_query: torch.Tensor,
+        topk_indices: torch.Tensor,
+        visible: torch.Tensor,
+        selected_lengths: torch.Tensor,
+        *,
+        resolved_extra_cache: torch.Tensor | None,
+        swa_indices: torch.Tensor | None,
+        swa_lengths: torch.Tensor | None,
+    ) -> torch.Tensor:
+        assert self.dcp is not None
+        assert self.dcp_q_gather is not None and self.dcp_lse_combine is not None
+        assert self.attention is not None
+        rows = int(absorbed_query.shape[0])
+        step = self.dcp_slice_rows
+        eff_swa_lengths = (
+            torch.where(self.dcp.shards.owner == 0, swa_lengths, 0)
+            if self.dual_bank and swa_lengths is not None
+            else swa_lengths
+        )
+        chunks: list[torch.Tensor] = []
+        for start in range(0, rows, step):
+            end = min(rows, start + step)
+            count = end - start
+            q_chunk = absorbed_query[start:end]
+            idx_chunk = topk_indices[start:end]
+            vis_chunk = visible[start:end]
+            sel_chunk = selected_lengths[start:end]
+            swa_i_chunk = None if swa_indices is None else swa_indices[start:end]
+            swa_l_chunk = None if eff_swa_lengths is None else eff_swa_lengths[start:end]
+            if count < step:
+                pad = step - count
+                dev = absorbed_query.device
+                q_chunk = torch.cat(
+                    (q_chunk, torch.zeros((pad, self.heads, ABSORBED_HEAD_DIM), dtype=q_chunk.dtype, device=dev)),
+                    dim=0,
+                )
+                idx_chunk = torch.cat(
+                    (idx_chunk, torch.full((pad, idx_chunk.shape[1]), -1, dtype=idx_chunk.dtype, device=dev)),
+                    dim=0,
+                )
+                vis_chunk = torch.cat((vis_chunk, torch.zeros((pad,), dtype=vis_chunk.dtype, device=dev)), dim=0)
+                sel_chunk = torch.cat((sel_chunk, torch.zeros((pad,), dtype=sel_chunk.dtype, device=dev)), dim=0)
+                if swa_i_chunk is not None and swa_l_chunk is not None:
+                    swa_i_chunk = torch.cat(
+                        (swa_i_chunk, torch.full((pad, swa_i_chunk.shape[1]), -1, dtype=swa_i_chunk.dtype, device=dev)),
+                        dim=0,
+                    )
+                    swa_l_chunk = torch.cat(
+                        (swa_l_chunk, torch.zeros((pad,), dtype=swa_l_chunk.dtype, device=dev)),
+                        dim=0,
+                    )
+            q_32 = self.dcp_q_gather(q_chunk)
+            if self.dual_bank:
+                partial_32, lse_32 = self.attention(
+                    q_32,
+                    idx_chunk,
+                    vis_chunk,
+                    sel_chunk,
+                    cache=self.cache,
+                    extra_cache=resolved_extra_cache,
+                    extra_selected=swa_i_chunk,
+                    extra_selected_lengths=swa_l_chunk,
+                )
+                assert swa_l_chunk is not None
+                has_keys = (sel_chunk + swa_l_chunk) > 0
+            else:
+                partial_32, lse_32 = self.attention(
+                    q_32,
+                    idx_chunk,
+                    vis_chunk,
+                    sel_chunk,
+                    cache=self.cache,
+                )
+                has_keys = sel_chunk > 0
+            lse_32 = torch.where(has_keys[:, None], lse_32, -float("inf"))
+            combined = self.dcp_lse_combine(partial_32, lse_32)
+            chunks.append(combined if count == step else combined[:count])
+        return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+
+    def _attend_dcp_bound(
+        self,
+        absorbed_query: torch.Tensor,
+        topk_indices: torch.Tensor,
+        visible: torch.Tensor,
+        selected_lengths: torch.Tensor,
+        *,
+        swa_indices: torch.Tensor | None,
+        swa_lengths: torch.Tensor | None,
+    ) -> torch.Tensor:
+        assert self.dcp is not None and self.scratch is not None
+        assert self.dcp_q_gather is not None and self.dcp_lse_combine is not None
+        assert self.attention is not None and self.attention.lse is not None
+        rows = int(absorbed_query.shape[0])
+        step = self.dcp_slice_rows
+        eff_swa_lengths = (
+            torch.where(self.dcp.shards.owner == 0, swa_lengths, 0)
+            if self.dual_bank and swa_lengths is not None
+            else swa_lengths
+        )
+        chunks: list[torch.Tensor] = []
+        for start in range(0, rows, step):
+            end = min(rows, start + step)
+            count = end - start
+            q_chunk = absorbed_query[start:end]
+            idx_chunk = topk_indices[start:end]
+            vis_chunk = visible[start:end]
+            sel_chunk = selected_lengths[start:end]
+            swa_i_chunk = None if swa_indices is None else swa_indices[start:end]
+            swa_l_chunk = None if eff_swa_lengths is None else eff_swa_lengths[start:end]
+            if count < step:
+                pad = step - count
+                dev = absorbed_query.device
+                q_chunk = torch.cat(
+                    (q_chunk, torch.zeros((pad, self.heads, ABSORBED_HEAD_DIM), dtype=q_chunk.dtype, device=dev)),
+                    dim=0,
+                )
+                idx_chunk = torch.cat(
+                    (idx_chunk, torch.full((pad, idx_chunk.shape[1]), -1, dtype=idx_chunk.dtype, device=dev)),
+                    dim=0,
+                )
+                vis_chunk = torch.cat((vis_chunk, torch.zeros((pad,), dtype=vis_chunk.dtype, device=dev)), dim=0)
+                sel_chunk = torch.cat((sel_chunk, torch.zeros((pad,), dtype=sel_chunk.dtype, device=dev)), dim=0)
+                if swa_i_chunk is not None and swa_l_chunk is not None:
+                    swa_i_chunk = torch.cat(
+                        (swa_i_chunk, torch.full((pad, swa_i_chunk.shape[1]), -1, dtype=swa_i_chunk.dtype, device=dev)),
+                        dim=0,
+                    )
+                    swa_l_chunk = torch.cat(
+                        (swa_l_chunk, torch.zeros((pad,), dtype=swa_l_chunk.dtype, device=dev)),
+                        dim=0,
+                    )
+            self.dcp_q_gather(q_chunk)
+            self.attention.inputs["selected_indices"].copy_(idx_chunk)
+            self.attention.inputs["cache_lengths"].copy_(vis_chunk)
+            self.attention.inputs["selected_lengths"].copy_(sel_chunk)
+            if self.dual_bank:
+                assert swa_i_chunk is not None and swa_l_chunk is not None
+                self.attention.inputs["extra_selected_indices"].copy_(swa_i_chunk)
+                self.attention.inputs["extra_selected_lengths"].copy_(swa_l_chunk)
+                has_keys = (sel_chunk + swa_l_chunk) > 0
+            else:
+                has_keys = sel_chunk > 0
+            partial_32 = self.attention()
+            lse_32 = torch.where(has_keys[:, None], self.attention.lse, -float("inf"))
+            combined = self.dcp_lse_combine(partial_32, lse_32)
+            chunks.append(combined.clone() if count == step else combined[:count].clone())
+        return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
 
 
 __all__ = [

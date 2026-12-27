@@ -32,7 +32,7 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 
-from .sharding import max_local_moe_intermediate_size
+from .sharding import align_dcp_context, max_local_moe_intermediate_size
 
 # GLM-5.4 text and vision geometry constants kept free of PyTorch imports.
 _VOCAB_SIZE = 154_880
@@ -360,6 +360,20 @@ class Glm54Parameters(RecipeParameters):
         help="store cycle-1 SWA=128 loop-layer caches in paged KV pools instead of fixed per-request rings",
         status_label=lambda v: "paged cycle-1 SWA" if v else None,
     )
+    dcp_degree: int = param(
+        1,
+        flag="--dcp-degree",
+        metavar="N",
+        value_type=int,
+        choices=(1, 3),
+        group="capacity and compression",
+        scope=ParameterScope.DEPLOYMENT,
+        manifest_key="dcp_degree",
+        dict_key="dcp_degree",
+        default_label="1 (replicated KV)",
+        help="decode context parallelism degree per 3-GPU subgroup (3 requires single-host TP6)",
+        status_label=lambda v: f"DCP={v}" if v > 1 else None,
+    )
     vocabulary_parallel_sampling: bool = param(
         False,
         flag="--vocabulary-parallel-sampling",
@@ -385,6 +399,8 @@ class Glm54Parameters(RecipeParameters):
             raise TypeError("host_embedding must be a boolean")
         if type(self.paged_swa) is not bool:
             raise TypeError("paged_swa must be a boolean")
+        if type(self.dcp_degree) is not int or self.dcp_degree not in (1, 3):
+            raise ValueError("dcp_degree must be 1 or 3")
         if type(self.vocabulary_parallel_sampling) is not bool:
             raise TypeError("vocabulary_parallel_sampling must be a boolean")
 
@@ -399,6 +415,8 @@ class Glm54Parameters(RecipeParameters):
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
+        if self.dcp_degree == 3:
+            sizes = tuple(size for size in sizes if size == 6)
         if self.prompt_logprobs is not None and self.prompt_logprobs.enabled and not self.multi_host:
             sizes = tuple(size for size in sizes if size != 6)
         return sizes
@@ -422,6 +440,13 @@ class Glm54Parameters(RecipeParameters):
         resolved_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
         if self.vocabulary_parallel_sampling and resolved_world == 1:
             raise UsageError("vocabulary-parallel sampling requires world_size > 1")
+        if self.dcp_degree == 3:
+            if resolved_world is not None and resolved_world != 6:
+                raise UsageError("--dcp-degree 3 requires GLM-5.4 TP6 (6 GPUs)")
+            if self.paged_swa:
+                raise UsageError("--dcp-degree 3 does not support --paged-swa")
+            if self.multi_host:
+                raise UsageError("--dcp-degree 3 is only supported on single-host TP6")
         if (
             self.prompt_logprobs is not None
             and self.prompt_logprobs.enabled
@@ -432,6 +457,8 @@ class Glm54Parameters(RecipeParameters):
 
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
         costs = super().adjust_rank_costs(costs, context)
+        if self.dcp_degree > 1:
+            costs = replace(costs, page_tokens=_PAGE_RECORDS * self.dcp_degree)
         if self.paged_swa:
             # Paged SWA moves the 28 cycle-1 banks into KV_PAGES and keeps one partial
             # 64-record page per loop layer in state_pool instead of a 128-record ring.
@@ -635,6 +662,10 @@ def prepare(
         kernel_cache=kernel_cache,
         retain_graphs=retain_graphs,
     )
+    if plan.parameters.dcp_degree > 1:
+        dcp_page_tokens = _PAGE_RECORDS * plan.parameters.dcp_degree
+        if prep_kwargs["context"] % dcp_page_tokens != 0:
+            prep_kwargs["context"] = align_dcp_context(prep_kwargs["context"], dcp_page_tokens)
     if plan.parameters.tiered_moe_offload.enabled:
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 

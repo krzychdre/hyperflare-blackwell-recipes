@@ -70,6 +70,7 @@ class LayerScratch:
         loop_swa_window: int = LOOP_SWA_WINDOW,
         has_indexer: bool = True,
         has_swa: bool = True,
+        dcp_degree: int = 1,
         empty: bool = False,
     ) -> LayerScratch:
         if world_size not in SUPPORTED_WORLD_SIZES:
@@ -98,6 +99,7 @@ class LayerScratch:
             loop_swa_window=loop_swa_window,
             has_indexer=has_indexer,
             has_swa=has_swa,
+            dcp_degree=dcp_degree,
             empty=empty,
         )
         mlp: MLPScratch | MoeScratch = (
@@ -190,6 +192,8 @@ class PreparedGlm54DecoderLayer:
         reserve_sms: int = 0,
         steering: LayerSteeringV2 | None = None,
         world_size: int,
+        dcp=None,
+        layer_index: int | None = None,
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 decoder layer mode must be 'decode' or 'prefill', got {mode!r}")
@@ -240,6 +244,8 @@ class PreparedGlm54DecoderLayer:
             swa_slot_builder=swa_slot_builder,
             position_axes=position_axes,
             inv_freq=inv_freq,
+            dcp=dcp,
+            layer_index=layer_index,
         )
 
         rows = int(scratch.residual.shape[0])

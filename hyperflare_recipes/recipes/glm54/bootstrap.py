@@ -357,6 +357,18 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
 
     @property
+    def speculative_widths(self) -> tuple[int, ...]:
+        widths = super().speculative_widths
+        if (
+            self.speculative_fixed_width is None
+            and 8 in widths
+            and 6 not in widths
+            and self.speculative_token_capacity >= 6
+        ):
+            return tuple(sorted((*widths, 6)))
+        return widths
+
+    @property
     def speculative_shapes(self) -> tuple[tuple[int, int], ...]:
         from ignition.components.capacity import speculative_shapes
 
@@ -1012,6 +1024,15 @@ def prepare_rank(
                 forward_namespace["dcp_topk_max_rows"] = DCP_TOPK_MAX_ROWS
                 forward_namespace["dcp_round3_recon"] = True
                 forward_namespace["tp6_fused_reduce_max_rows"] = TP6_FUSED_REDUCE_MAX_ROWS
+            small_buckets = [c for c in (64, 128) if c in config.prefill_capacities]
+            tuning_payload["prefill_pipelined_2half"] = True
+            tuning_payload["prefill_small_buckets"] = small_buckets
+            forward_namespace["prefill_pipelined_2half"] = True
+            forward_namespace["prefill_small_buckets"] = small_buckets
+            forward_namespace["dcp_separate_index_recon_buf"] = bool(dcp_degree > 1)
+            forward_namespace["swa_stage_batched_v1"] = True
+            if config.mtp:
+                forward_namespace["speculative_widths"] = list(config.speculative_widths)
             for _flag in (
                 "B12X_W4A16_A4_PREFILL_FUSED_SUM",
                 "B12X_W4A16_SMALL_M_SPLITK",

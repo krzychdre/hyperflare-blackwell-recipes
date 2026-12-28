@@ -312,7 +312,7 @@ def pack_speculative_metadata(
     blocks_per_page, _, _ = resolve_page_geometry(
         page_tokens,
         loop_swa_window=loop_swa_window,
-        dcp_size=dcp_size,
+        dcp_size=dcp_degree if dcp_shards is not None else dcp_size,
     )
     capacity = inputs.request_state_rows.shape[0]
     active_bool = active.to(torch.bool)
@@ -537,7 +537,7 @@ class PreparedBatch:
         self.blocks_per_page = blocks_per_page
         self.loop_swa_window = resolved_window
         self.paged_swa = resolved_paged_swa
-        if resolved_dcp_size > 1 and dcp_rank is None:
+        if resolved_dcp_size > 1 and dcp_shards is None and dcp_rank is None:
             raise ValueError("GLM-5.4 PreparedBatch requires dcp_rank when dcp_size > 1")
         self.dcp_rank = dcp_rank
         self.dcp_size = resolved_dcp_size

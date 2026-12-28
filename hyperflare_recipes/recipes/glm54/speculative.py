@@ -98,8 +98,8 @@ class SpeculativePreparation:
         self.max_cache_pages = max_cache_pages
         self.page_tokens = pool.page_tokens
         self.dcp = dcp
-        self.dcp_size = 1 if dcp is None else int(dcp.dcp_size)
-        self.dcp_rank = None if dcp is None else dcp.rank_tensor
+        self.dcp_size = 1 if dcp is None else int(getattr(dcp, "dcp_size", getattr(dcp, "degree", 1)))
+        self.dcp_rank = None if dcp is None else getattr(dcp, "rank_tensor", None)
         first_loop = next(iter(pool.decoder.loop_layers.values()), None)
         self.loop_swa_window = LOOP_SWA_WINDOW if first_loop is None else int(first_loop.window_tokens)
         blocks = int(inputs.page_tables.shape[1])
@@ -743,7 +743,7 @@ class PreparedSpeculativeDecode:
                 step_topk = _append_draft_slot(
                     step_topk,
                     draft_metadata.indexed.positions
-                    if o.dcp_size > 1
+                    if (o.dcp_size > 1 and o.dcp_shards is None)
                     else draft_metadata.indexed.token_slots,
                     tok_active,
                     step_index=i,

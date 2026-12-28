@@ -18,6 +18,7 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .contract import PAGE_RECORDS, VOCABULARY
+from .dcp import compute_dcp_token_slots
 from .indexer import IndexMetadata
 from .mla import HIDDEN_SIZE, NUM_HEADS, MLAScratch, PreparedGlm54MLA, _output_width, _projection_activation_mode
 from .model import Glm54Attention, Glm54Config, Glm54MoE, Glm54TextConfig
@@ -72,7 +73,8 @@ class MTPScratch:
         *,
         page_tokens: int = PAGE_RECORDS,
         moe: bool = True,
-        dcp_degree: int = 1,
+        dcp_size: int = 1,
+        dcp_degree: int | None = None,
         empty: bool = False,
     ) -> MTPScratch:
         if world_size not in SUPPORTED_WORLD_SIZES:
@@ -102,7 +104,7 @@ class MTPScratch:
                 page_tokens=page_tokens,
                 has_indexer=True,
                 has_swa=False,
-                dcp_degree=dcp_degree,
+                dcp_size=dcp_size if dcp_degree is None else dcp_degree,
                 empty=empty,
             ),
             moe=MoeScratch.allocate(tokens, world_size, device) if moe else None,
@@ -211,6 +213,8 @@ class DraftMetadata:
         mrope_delta: torch.Tensor | None = None,
         mrope_positions: torch.Tensor | None = None,
         dcp_shards=None,
+        dcp_rank: int | torch.Tensor | None = None,
+        dcp_size: int = 1,
     ) -> DraftMetadata:
         metadata = cls(
             int(lengths.numel()) * capacity,
@@ -231,6 +235,8 @@ class DraftMetadata:
             mrope_delta=mrope_delta,
             mrope_positions=mrope_positions,
             dcp_shards=dcp_shards,
+            dcp_rank=dcp_rank,
+            dcp_size=dcp_size,
         )
         return metadata
 
@@ -248,6 +254,8 @@ class DraftMetadata:
         mrope_delta: torch.Tensor | None = None,
         mrope_positions: torch.Tensor | None = None,
         dcp_shards=None,
+        dcp_rank: int | torch.Tensor | None = None,
+        dcp_size: int = 1,
     ) -> None:
         """Populate packed draft tokens, hidden states, positions, MRoPE coordinates, and cache slots."""
         m = self.indexed
@@ -307,6 +315,19 @@ class DraftMetadata:
         m.block_table.copy_(tables[safe_slots])
         if dcp_shards is not None and dcp_shards.world > 1:
             m.token_slots.copy_(dcp_shards.token_slots(resolved_pos, m.block_table, m.requests))
+        elif dcp_size > 1:
+            if dcp_rank is None:
+                raise ValueError("GLM-5.4 DCP draft metadata requires dcp_rank")
+            m.token_slots.copy_(
+                compute_dcp_token_slots(
+                    resolved_pos,
+                    m.block_table,
+                    row,
+                    dcp_rank=dcp_rank,
+                    dcp_size=dcp_size,
+                    page_tokens=self.page_tokens,
+                )
+            )
         else:
             col = (position // self.page_tokens).clamp(0, blocks - 1)
             page = m.block_table[row, col].to(torch.int64)
@@ -418,6 +439,7 @@ class PreparedGlm54MTP:
         self.index_share_for_mtp_iteration = bool(text_config.index_share_for_mtp_iteration)
         self.mask_position_zero = bool(mask_position_zero)
         self.vocabulary_parallel = bool(vocabulary_parallel)
+        self.dcp = dcp
         self._functional = False
 
         rows = int(metadata.token_ids.numel())
@@ -444,7 +466,7 @@ class PreparedGlm54MTP:
                 device,
                 page_tokens=page_tokens,
                 moe=not cache_only,
-                dcp_degree=1 if dcp is None else int(dcp.degree),
+                dcp_size=1 if dcp is None else int(getattr(dcp, "dcp_size", getattr(dcp, "degree", 1))),
             )
         self.scratch: MTPScratch | None = scratch
         self.embedded: torch.Tensor | None = scratch.embedded
@@ -731,6 +753,7 @@ class PreparedGlm54MTP:
             normalized,
             metadata.indexed,
             reuse_topk=reuse_topk,
+            return_global_topk=bool(return_topk and self.dcp is not None),
         )
 
         if self._functional:

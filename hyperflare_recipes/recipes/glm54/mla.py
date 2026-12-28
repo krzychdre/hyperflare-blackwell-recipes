@@ -29,7 +29,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 
 from .contract import LATENT_RECORD_BYTES, LOOP_SWA_WINDOW, PAGE_RECORDS
-from .dcp import DCP_SLICE_ROWS, PreparedGlm54DCPKVReconstruct, subgroup_head_widths
+from .dcp_tp6 import DCP_SLICE_ROWS, PreparedGlm54DCPKVReconstruct, subgroup_head_widths
 from .indexer import (
     INDEX_HEAD_DIM,
     INDEX_K_NORM_EPS,
@@ -100,6 +100,9 @@ class MLAScratch:
     selected_lengths: torch.Tensor
     swa_selected_indices: torch.Tensor | None = None
     swa_selected_lengths: torch.Tensor | None = None
+    dcp_q_all: torch.Tensor | None = None
+    dcp_attended_all: torch.Tensor | None = None
+    dcp_lse_all: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -114,7 +117,8 @@ class MLAScratch:
         loop_swa_window: int = LOOP_SWA_WINDOW,
         has_indexer: bool = True,
         has_swa: bool = True,
-        dcp_degree: int = 1,
+        dcp_size: int = 1,
+        dcp_degree: int | None = None,
         empty: bool = False,
     ) -> MLAScratch:
         if type(tokens) is not int or tokens <= 0:
@@ -127,7 +131,8 @@ class MLAScratch:
             raise ValueError(f"GLM-5.4 MLA scratch requires positive block capacity, got {blocks!r}")
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 MLA scratch requires mode 'decode' or 'prefill', got {mode!r}")
-        _validate_blocks_per_page(page_tokens, dcp_degree=dcp_degree)
+        eff_dcp = dcp_size if dcp_degree is None else dcp_degree
+        _validate_blocks_per_page(page_tokens, dcp_degree=eff_dcp)
 
         alloc = torch.empty if empty else torch.zeros
 
@@ -137,7 +142,7 @@ class MLAScratch:
         projected = buf(tokens, QKV_A_WIDTH)
         index = (
             IndexScratch.allocate(
-                tokens, blocks, mode, device, page_tokens=page_tokens, dcp_degree=dcp_degree, empty=empty
+                tokens, blocks, mode, device, page_tokens=page_tokens, dcp_size=dcp_size if dcp_degree is None else dcp_degree, empty=empty
             )
             if has_indexer
             else None
@@ -148,8 +153,13 @@ class MLAScratch:
         selected_lengths = (
             index.selected_lengths if index is not None else buf(tokens, dtype=torch.int32)
         )
-        swa_selected_indices = buf(tokens, loop_swa_window, dtype=torch.int32) if has_swa else None
+        swa_width = loop_swa_window // eff_dcp if (eff_dcp == 4 and mode == "decode") else loop_swa_window
+        swa_selected_indices = buf(tokens, swa_width, dtype=torch.int32) if has_swa else None
         swa_selected_lengths = buf(tokens, dtype=torch.int32) if has_swa else None
+        dcp_decode = eff_dcp == 4 and mode == "decode"
+        dcp_q_all = buf(tokens, NUM_HEADS, ABSORBED_HEAD_DIM) if dcp_decode else None
+        dcp_attended_all = buf(tokens, NUM_HEADS, KV_LORA_RANK) if dcp_decode else None
+        dcp_lse_all = buf(tokens, NUM_HEADS, dtype=torch.float32) if dcp_decode else None
         return cls(
             projected_input=projected,
             query_input=projected[:, :Q_LORA_RANK],
@@ -169,6 +179,9 @@ class MLAScratch:
             selected_lengths=selected_lengths,
             swa_selected_indices=swa_selected_indices,
             swa_selected_lengths=swa_selected_lengths,
+            dcp_q_all=dcp_q_all,
+            dcp_attended_all=dcp_attended_all,
+            dcp_lse_all=dcp_lse_all,
         )
 
     def rows(self, tokens: int, mode: str) -> MLAScratch:
@@ -196,6 +209,9 @@ class MLAScratch:
             selected_lengths=index.selected_lengths if index is not None else self.selected_lengths[:tokens],
             swa_selected_indices=None if self.swa_selected_indices is None else self.swa_selected_indices[:tokens],
             swa_selected_lengths=None if self.swa_selected_lengths is None else self.swa_selected_lengths[:tokens],
+            dcp_q_all=None if self.dcp_q_all is None else self.dcp_q_all[:tokens],
+            dcp_attended_all=None if self.dcp_attended_all is None else self.dcp_attended_all[:tokens],
+            dcp_lse_all=None if self.dcp_lse_all is None else self.dcp_lse_all[:tokens],
         )
 
     def for_heads(self, local_heads: int) -> MLAScratch:
@@ -356,8 +372,9 @@ class PreparedGlm54MLA:
         if dual_bank and cache_only:
             raise ValueError("GLM-5.4 MLA cannot combine dual_bank=True with cache_only=True")
 
-        dcp_degree = 1 if dcp is None else int(dcp.degree)
-        blocks_per_page = _validate_blocks_per_page(page_tokens, dcp_degree=dcp_degree)
+        dcp_size = 1 if dcp is None else int(getattr(dcp, "dcp_size", getattr(dcp, "degree", 1)))
+        dcp_degree = dcp_size
+        blocks_per_page = _validate_blocks_per_page(page_tokens, dcp_degree=dcp_size)
         rows = int(scratch.query.shape[0])
         heads = int(weights["kv_b_proj"].shape[0])
         scratch = scratch.for_heads(heads)
@@ -470,6 +487,8 @@ class PreparedGlm54MLA:
         self.rope_theta = resolved_theta
         self._functional = False
         self._max_cache_pages = max_cache_pages
+        self.dcp = dcp
+        self.dcp_size = dcp_size
 
         q_a_norm = weights["q_a_layernorm.weight"]
         kv_a_norm = weights["kv_a_layernorm.weight"]
@@ -702,7 +721,7 @@ class PreparedGlm54MLA:
                 dcp=dcp,
             )
 
-        if dcp is not None and self._dcp_recon_prefill:
+        if dcp is not None and hasattr(dcp, 'shards') and self._dcp_recon_prefill:
             resolved_layer = getattr(module, "layer_idx", None) if layer_index is None else layer_index
             if resolved_layer is None:
                 raise ValueError("DCP-enabled GLM-5.4 MLA requires layer_index")
@@ -715,7 +734,7 @@ class PreparedGlm54MLA:
                 name=f"{name}.dcp_kv_recon",
                 device=device,
             )
-        elif dcp is not None:
+        elif dcp is not None and hasattr(dcp, 'shards'):
             resolved_layer = getattr(module, "layer_idx", None) if layer_index is None else layer_index
             if resolved_layer is None:
                 raise ValueError("DCP-enabled GLM-5.4 MLA requires layer_index")
@@ -807,6 +826,7 @@ class PreparedGlm54MLA:
                 coordinator=dcp.coordinator,
                 name=f"{name}.dcp_lse",
                 staging=(lse_send_buf, lse_rec_buf),
+
             )
 
         self.attention, self.swa_slot_builder = self._init_attention(
@@ -834,24 +854,53 @@ class PreparedGlm54MLA:
         swa_slot_builder: PreparedSwaSlotBuilder | None,
         max_cache_pages: int | None,
     ) -> tuple[PreparedSparseMLA, PreparedSwaSlotBuilder | None]:
-        max_kv_rows = max(state.cache.shape[0], self.blocks_per_page * (max_cache_pages or 0)) * PAGE_RECORDS
-        sparse_mode = "decode" if self.mode == "decode" else "extend"
-        use_dcp_exchange = self.dcp is not None and not self._dcp_recon_prefill
-        attn_heads = self.dcp_total_heads if use_dcp_exchange else self.heads
-        attn_rows = self.dcp_slice_rows if use_dcp_exchange else self.rows
-        q_in = self._dcp_q_buf if use_dcp_exchange else scratch.absorbed_query
-        out_in = self._dcp_partial_buf if use_dcp_exchange else scratch.attended
-        lse_in = self._dcp_lse_buf if use_dcp_exchange else None
-        sel_in = scratch.selected_indices[:attn_rows] if use_dcp_exchange else scratch.selected_indices
-        vis_in = scratch.visible[:attn_rows] if use_dcp_exchange else scratch.visible
-        sel_len_in = scratch.selected_lengths[:attn_rows] if use_dcp_exchange else scratch.selected_lengths
-        lse_kwargs = dict(return_lse=True, lse_scale="natural") if use_dcp_exchange else {}
-        if self._dcp_recon_prefill:
-            assert self.dcp is not None
-            attn_cache = self.dcp.latent_recon_view(self._recon_max_superpages)
-            max_kv_rows = self._recon_max_superpages * self.dcp.shards.world * PAGE_RECORDS
+        tp6_dcp = self.dcp is not None and hasattr(self.dcp, "shards")
+        dcp_decode = self.dcp is not None and not tp6_dcp and self.mode == "decode"
+        dcp_prefill = self.dcp is not None and not tp6_dcp and self.mode == "prefill"
+        if dcp_prefill:
+            max_kv_rows = max(
+                int(state.cache.shape[0]),
+                int(self.dcp.max_superpages) * self.dcp_size,
+            ) * PAGE_RECORDS
         else:
+            max_kv_rows = max(state.cache.shape[0], self.blocks_per_page * (max_cache_pages or 0)) * PAGE_RECORDS
+        sparse_mode = "decode" if self.mode == "decode" else "extend"
+        use_dcp_exchange = tp6_dcp and not self._dcp_recon_prefill
+        if dcp_decode:
+            attn_heads = NUM_HEADS
+            attn_rows = self.rows
+            q_in = scratch.dcp_q_all
+            out_in = scratch.dcp_attended_all
+            lse_in = scratch.dcp_lse_all
+            assert q_in is not None and out_in is not None
+            self.dcp.head_exchange.declare_rows(
+                self.rows,
+                session=session,
+                coordinator=self.dcp.coordinator,
+                examples=self.dcp.examples,
+                natural_log=False,
+            )
+            sel_in = scratch.selected_indices
+            vis_in = scratch.visible
+            sel_len_in = scratch.selected_lengths
+            lse_kwargs = {}
             attn_cache = state.cache
+        else:
+            attn_heads = self.dcp_total_heads if use_dcp_exchange else self.heads
+            attn_rows = self.dcp_slice_rows if use_dcp_exchange else self.rows
+            q_in = self._dcp_q_buf if use_dcp_exchange else scratch.absorbed_query
+            out_in = self._dcp_partial_buf if use_dcp_exchange else scratch.attended
+            lse_in = self._dcp_lse_buf if use_dcp_exchange else None
+            sel_in = scratch.selected_indices[:attn_rows] if use_dcp_exchange else scratch.selected_indices
+            vis_in = scratch.visible[:attn_rows] if use_dcp_exchange else scratch.visible
+            sel_len_in = scratch.selected_lengths[:attn_rows] if use_dcp_exchange else scratch.selected_lengths
+            lse_kwargs = dict(return_lse=True, lse_scale="natural") if use_dcp_exchange else {}
+            if getattr(self, "_dcp_recon_prefill", False):
+                assert self.dcp is not None
+                attn_cache = self.dcp.latent_recon_view(self._recon_max_superpages)
+                max_kv_rows = self._recon_max_superpages * self.dcp.shards.world * PAGE_RECORDS
+            else:
+                attn_cache = state.cache
         if not dual_bank:
             caps = sparse_mla.Caps(
                 device=self.device,
@@ -868,6 +917,7 @@ class PreparedGlm54MLA:
                 model_type=sparse_mla.ModelType.GLM_NSA,
                 cache_record_bytes=LATENT_RECORD_BYTES,
                 has_extra_cache=False,
+                return_lse=dcp_decode,
                 mode=sparse_mode,
                 **lse_kwargs,
             )
@@ -890,6 +940,7 @@ class PreparedGlm54MLA:
         assert scratch.swa_selected_indices is not None and scratch.swa_selected_lengths is not None
         window_tokens = int(state.loop.window_tokens)
         extra_page_size = self._extra_page_size
+        max_extra_width = window_tokens // self.dcp_size if (dcp_decode and not tp6_dcp) else window_tokens
         swa_sel_in = scratch.swa_selected_indices[:attn_rows] if use_dcp_exchange else scratch.swa_selected_indices
         swa_len_in = scratch.swa_selected_lengths[:attn_rows] if use_dcp_exchange else scratch.swa_selected_lengths
         caps = sparse_mla.Caps(
@@ -907,8 +958,9 @@ class PreparedGlm54MLA:
             model_type=sparse_mla.ModelType.GLM_NSA,
             cache_record_bytes=LATENT_RECORD_BYTES,
             has_extra_cache=True,
-            max_extra_width=window_tokens,
+            max_extra_width=max_extra_width,
             extra_page_size=extra_page_size,
+            return_lse=dcp_decode,
             mode=sparse_mode,
             **lse_kwargs,
         )
@@ -929,18 +981,22 @@ class PreparedGlm54MLA:
             extra_selected_lengths=swa_len_in,
         )
         builder = (
-            swa_slot_builder
-            if swa_slot_builder is not None
-            else PreparedSwaSlotBuilder(
-                page_size=extra_page_size if state.loop.ring_capacity > 0 else self.page_tokens,
-                window_size=window_tokens,
-                max_window=int(scratch.swa_selected_indices.shape[1]),
-                ring_capacity=int(state.loop.ring_capacity),
-                device=self.device,
-                positions_dtype=metadata.positions.dtype,
-                requests_dtype=metadata.requests.dtype,
-                extra_selected_indices=scratch.swa_selected_indices,
-                extra_selected_lengths=scratch.swa_selected_lengths,
+            None
+            if (self.dcp is not None and self.mode == "decode")
+            else (
+                swa_slot_builder
+                if swa_slot_builder is not None
+                else PreparedSwaSlotBuilder(
+                    page_size=extra_page_size if state.loop.ring_capacity > 0 else self.page_tokens,
+                    window_size=window_tokens,
+                    max_window=int(scratch.swa_selected_indices.shape[1]),
+                    ring_capacity=int(state.loop.ring_capacity),
+                    device=self.device,
+                    positions_dtype=metadata.positions.dtype,
+                    requests_dtype=metadata.requests.dtype,
+                    extra_selected_indices=scratch.swa_selected_indices,
+                    extra_selected_lengths=scratch.swa_selected_lengths,
+                )
             )
         )
         return attention, builder
@@ -1025,6 +1081,8 @@ class PreparedGlm54MLA:
         view.rope_theta = self.rope_theta
         view._functional = False
         view._max_cache_pages = self._max_cache_pages if max_cache_pages is None else max_cache_pages
+        view.dcp = self.dcp
+        view.dcp_size = self.dcp_size
 
         view.q_a_layernorm_weight = self.q_a_layernorm_weight
         view.kv_a_layernorm_weight = self.kv_a_layernorm_weight
@@ -1233,6 +1291,9 @@ class PreparedGlm54MLA:
         prev_end_sp: torch.Tensor | None = None,
         end_sp_override: torch.Tensor | None = None,
         skip_kv_recon: bool = False,
+        linear_latent_cache: torch.Tensor | None = None,
+        linear_index_cache: torch.Tensor | None = None,
+        return_global_topk: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return self.forward(
             source,
@@ -1247,6 +1308,9 @@ class PreparedGlm54MLA:
             prev_end_sp=prev_end_sp,
             end_sp_override=end_sp_override,
             skip_kv_recon=skip_kv_recon,
+            linear_latent_cache=linear_latent_cache,
+            linear_index_cache=linear_index_cache,
+            return_global_topk=return_global_topk,
         )
 
     def forward(
@@ -1264,9 +1328,28 @@ class PreparedGlm54MLA:
         prev_end_sp: torch.Tensor | None = None,
         end_sp_override: torch.Tensor | None = None,
         skip_kv_recon: bool = False,
+        linear_latent_cache: torch.Tensor | None = None,
+        linear_index_cache: torch.Tensor | None = None,
+        return_global_topk: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.cache_only:
             raise RuntimeError("cache_only PreparedGlm54MLA only supports absorb()")
+        if not self._functional and self.dcp is not None:
+            raise RuntimeError(
+                "DCP PreparedGlm54MLA requires functional() execution; bound forward() is unsupported"
+            )
+        if not self._functional and (linear_latent_cache is not None or linear_index_cache is not None):
+            raise ValueError(
+                "linear_latent_cache and linear_index_cache overrides require functional() execution"
+            )
+        if self.dcp is not None and self.mode == "prefill":
+            if linear_latent_cache is None or (
+                self.indexer is not None and linear_index_cache is None
+            ):
+                raise ValueError(
+                    "DCP prefill PreparedGlm54MLA requires reconstructed linear_latent_cache "
+                    "(and linear_index_cache when indexed)"
+                )
         if not self.dual_bank and (extra_cache is not None or extra_slots is not None):
             raise ValueError("extra_cache and extra_slots require dual-bank GLM-5.4 MLA")
         if (swa_selected_indices is None) != (swa_selected_lengths is None):
@@ -1326,109 +1409,218 @@ class PreparedGlm54MLA:
                 self.writer(latent, k_pe, slots, cache=resolved_extra_cache)
             else:
                 self.writer(latent, k_pe, metadata.token_slots)
+                if linear_latent_cache is not None:
+                    linear_slots = torch.where(metadata.positions >= 0, metadata.positions, -1)
+                    self.writer(latent, k_pe, linear_slots, cache=linear_latent_cache)
 
-            if self.dual_bank:
-                if prev_topk_indices is None or prev_selected_lengths is None:
-                    raise ValueError("dual-bank GLM-5.4 MLA requires cycle-0 (prev_topk_indices, prev_selected_lengths)")
-                topk_indices, selected_lengths = prev_topk_indices, prev_selected_lengths
-                if swa_selected_indices is None:
-                    assert self.swa_slot_builder is not None
-                    swa_indices, swa_lengths = self.swa_slot_builder(
+            dcp_decode = self.dcp is not None and not hasattr(self.dcp, "shards") and self.mode == "decode"
+            if dcp_decode:
+                from .dcp import build_dcp_swa_indices, compute_dcp_local_visible
+
+                visible = compute_dcp_local_visible(
+                    metadata.positions,
+                    dcp_rank=self.dcp.rank_tensor,
+                    dcp_size=self.dcp_size,
+                )
+                if self.dual_bank:
+                    if prev_topk_indices is None or prev_selected_lengths is None:
+                        raise ValueError("dual-bank GLM-5.4 MLA requires cycle-0 (prev_topk_indices, prev_selected_lengths)")
+                    topk_indices, selected_lengths = prev_topk_indices, prev_selected_lengths
+                    return_topk_indices, return_selected_lengths = topk_indices, selected_lengths
+                    if swa_selected_indices is None:
+                        assert self.state.loop is not None
+                        swa_indices, swa_lengths = build_dcp_swa_indices(
+                            metadata.positions,
+                            metadata.requests,
+                            metadata.state_slots,
+                            dcp_rank=self.dcp.rank_tensor,
+                            dcp_size=self.dcp_size,
+                            window_size=int(self.state.loop.window_tokens),
+                            ring_capacity=int(self.state.loop.ring_capacity),
+                        )
+                    else:
+                        swa_indices, swa_lengths = swa_selected_indices, swa_selected_lengths
+                elif reuse_topk is not None:
+                    from .dcp import dcp_filter_global_topk_op
+
+                    global_topk, global_lengths = reuse_topk
+                    out_phys = torch.empty(
+                        (rows, int(global_topk.shape[1])), dtype=torch.int32, device=device
+                    )
+                    out_lengths = torch.empty((rows,), dtype=torch.int32, device=device)
+                    dcp_filter_global_topk_op(
+                        global_topk,
                         metadata.positions,
                         metadata.requests,
-                        metadata.swa_block_table,
+                        metadata.block_table,
+                        self.dcp.rank_tensor,
+                        out_phys,
+                        out_lengths,
+                        self.dcp_size,
                     )
+                    topk_indices, selected_lengths = out_phys, out_lengths
+                    return_topk_indices, return_selected_lengths = global_topk, global_lengths
+                    swa_indices = swa_lengths = None
+                elif self.indexer is not None:
+                    local_ids, local_scores = self.indexer.score_local_dcp(
+                        source, query_residual, metadata, dcp_visible=visible
+                    )
+                    if return_global_topk:
+                        (
+                            topk_indices,
+                            selected_lengths,
+                            return_topk_indices,
+                            return_selected_lengths,
+                        ) = self.indexer.merge_dcp(
+                            local_ids, local_scores, metadata, return_global=True
+                        )
+                    else:
+                        topk_indices, selected_lengths = self.indexer.merge_dcp(
+                            local_ids, local_scores, metadata
+                        )
+                        return_topk_indices, return_selected_lengths = topk_indices, selected_lengths
+                    swa_indices = swa_lengths = None
                 else:
-                    swa_indices, swa_lengths = swa_selected_indices, swa_selected_lengths
-            elif self.indexer is not None and reuse_topk is None:
-                topk_indices, selected_lengths = self.indexer(
-                    source, query_residual, metadata, prev_end_sp=prev_end_sp
-                )
-                swa_indices = swa_lengths = None
-            else:
-                if prev_topk_indices is None or prev_selected_lengths is None:
-                    raise ValueError(
-                        "shared-indexer GLM-5.4 MLA requires (prev_topk_indices, prev_selected_lengths)"
-                    )
-                topk_indices, selected_lengths = prev_topk_indices, prev_selected_lengths
-                swa_indices = swa_lengths = None
+                    if prev_topk_indices is None or prev_selected_lengths is None:
+                        raise ValueError(
+                            "shared-indexer GLM-5.4 MLA requires (prev_topk_indices, prev_selected_lengths)"
+                        )
+                    topk_indices, selected_lengths = prev_topk_indices, prev_selected_lengths
+                    return_topk_indices, return_selected_lengths = topk_indices, selected_lengths
+                    swa_indices = swa_lengths = None
 
-            visible = (
-                self.dcp.shards.local_tokens(metadata.positions + 1)
-                if (self.dcp is not None and not self._dcp_recon_prefill)
-                else (metadata.positions + 1).clamp_min(0).to(torch.int32)
-            )
-            assert self.attention is not None and self.value_expansion is not None
-            if self._dcp_recon_prefill:
-                assert self.dcp is not None and self.dcp_kv_recon is not None
-                recon_view = self.dcp.latent_recon_view(self._recon_max_superpages)
-                if not skip_kv_recon:
-                    self.dcp_kv_recon.reconstruct_full(
-                        self.cache,
-                        metadata.block_table[:1],
-                        metadata.positions,
-                        recon_view,
-                        dependencies=(topk_indices, selected_lengths),
-                        end_sp=end_sp_override,
-                        prev_end_sp=prev_end_sp,
-                    )
-                attn_cache = recon_view
-            else:
-                attn_cache = self.cache
-            if self.dcp is not None and not self._dcp_recon_prefill:
-                attended = self._attend_dcp_functional(
-                    absorbed_query,
+                assert self.attention is not None and self.value_expansion is not None
+                q_all = self.dcp.head_exchange.q_ag(
+                    absorbed_query, dependencies=(topk_indices, selected_lengths)
+                )
+                p_out, p_lse = self.attention(
+                    q_all,
                     topk_indices,
                     visible,
                     selected_lengths,
-                    resolved_extra_cache=resolved_extra_cache,
-                    swa_indices=swa_indices,
-                    swa_lengths=swa_lengths,
+                    cache=self.cache,
+                    extra_cache=resolved_extra_cache if self.dual_bank else None,
+                    extra_selected=swa_indices if self.dual_bank else None,
+                    extra_selected_lengths=swa_lengths if self.dual_bank else None,
+                )
+                attended = self.dcp.head_exchange.lse_reduce_scatter(
+                    p_out, p_lse, natural_log=False
                 )
                 expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1)
-            elif self.attention.output is None and not self.attention.return_lse:
-                if self.dual_bank:
-                    expanded = self.attention.attend_and_expand(
-                        absorbed_query,
-                        topk_indices,
-                        visible,
-                        selected_lengths,
-                        self.value_expansion.weight,
-                        cache=attn_cache,
-                        extra_cache=resolved_extra_cache,
-                        extra_selected=swa_indices,
-                        extra_selected_lengths=swa_lengths,
-                    )
-                else:
-                    expanded = self.attention.attend_and_expand(
-                        absorbed_query,
-                        topk_indices,
-                        visible,
-                        selected_lengths,
-                        self.value_expansion.weight,
-                        cache=attn_cache,
-                    )
+                topk_indices, selected_lengths = return_topk_indices, return_selected_lengths
             else:
+                tp6_dcp = self.dcp is not None and hasattr(self.dcp, "shards")
                 if self.dual_bank:
-                    attended = self.attention(
-                        absorbed_query,
-                        topk_indices,
-                        visible,
-                        selected_lengths,
-                        cache=attn_cache,
-                        extra_cache=resolved_extra_cache,
-                        extra_selected=swa_indices,
-                        extra_selected_lengths=swa_lengths,
+                    if prev_topk_indices is None or prev_selected_lengths is None:
+                        raise ValueError("dual-bank GLM-5.4 MLA requires cycle-0 (prev_topk_indices, prev_selected_lengths)")
+                    topk_indices, selected_lengths = prev_topk_indices, prev_selected_lengths
+                    if swa_selected_indices is None:
+                        assert self.swa_slot_builder is not None
+                        swa_indices, swa_lengths = self.swa_slot_builder(
+                            metadata.positions,
+                            metadata.requests,
+                            metadata.swa_block_table,
+                        )
+                    else:
+                        swa_indices, swa_lengths = swa_selected_indices, swa_selected_lengths
+                elif self.indexer is not None and reuse_topk is None:
+                    topk_indices, selected_lengths = self.indexer(
+                        source,
+                        query_residual,
+                        metadata,
+                        prev_end_sp=prev_end_sp,
+                        linear_index_cache=linear_index_cache,
+                        linear_page_table=(
+                            None if (self.dcp is None or tp6_dcp) else self.dcp.identity_page_table
+                        ),
                     )
+                    swa_indices = swa_lengths = None
                 else:
-                    attended = self.attention(
+                    if prev_topk_indices is None or prev_selected_lengths is None:
+                        raise ValueError(
+                            "shared-indexer GLM-5.4 MLA requires (prev_topk_indices, prev_selected_lengths)"
+                        )
+                    topk_indices, selected_lengths = prev_topk_indices, prev_selected_lengths
+                    swa_indices = swa_lengths = None
+
+                visible = (
+                    self.dcp.shards.local_tokens(metadata.positions + 1)
+                    if (tp6_dcp and not self._dcp_recon_prefill)
+                    else (metadata.positions + 1).clamp_min(0).to(torch.int32)
+                )
+                if self._dcp_recon_prefill:
+                    assert self.dcp is not None and self.dcp_kv_recon is not None
+                    recon_view = self.dcp.latent_recon_view(self._recon_max_superpages)
+                    if not skip_kv_recon:
+                        self.dcp_kv_recon.reconstruct_full(
+                            self.cache,
+                            metadata.block_table[:1],
+                            metadata.positions,
+                            recon_view,
+                            dependencies=(topk_indices, selected_lengths),
+                            end_sp=end_sp_override,
+                            prev_end_sp=prev_end_sp,
+                        )
+                    resolved_main_cache = recon_view
+                elif linear_latent_cache is not None:
+                    resolved_main_cache = linear_latent_cache
+                else:
+                    resolved_main_cache = self.cache
+                assert self.attention is not None and self.value_expansion is not None
+                if tp6_dcp and not self._dcp_recon_prefill:
+                    attended = self._attend_dcp_functional(
                         absorbed_query,
                         topk_indices,
                         visible,
                         selected_lengths,
-                        cache=attn_cache,
+                        resolved_extra_cache=resolved_extra_cache,
+                        swa_indices=swa_indices,
+                        swa_lengths=swa_lengths,
                     )
-                expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1)
+                    expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1)
+                elif self.attention.output is None and not self.attention.return_lse:
+                    if self.dual_bank:
+                        expanded = self.attention.attend_and_expand(
+                            absorbed_query,
+                            topk_indices,
+                            visible,
+                            selected_lengths,
+                            self.value_expansion.weight,
+                            cache=resolved_main_cache,
+                            extra_cache=resolved_extra_cache,
+                            extra_selected=swa_indices,
+                            extra_selected_lengths=swa_lengths,
+                        )
+                    else:
+                        expanded = self.attention.attend_and_expand(
+                            absorbed_query,
+                            topk_indices,
+                            visible,
+                            selected_lengths,
+                            self.value_expansion.weight,
+                            cache=resolved_main_cache,
+                        )
+                else:
+                    if self.dual_bank:
+                        attended = self.attention(
+                            absorbed_query,
+                            topk_indices,
+                            visible,
+                            selected_lengths,
+                            cache=resolved_main_cache,
+                            extra_cache=resolved_extra_cache,
+                            extra_selected=swa_indices,
+                            extra_selected_lengths=swa_lengths,
+                        )
+                    else:
+                        attended = self.attention(
+                            absorbed_query,
+                            topk_indices,
+                            visible,
+                            selected_lengths,
+                            cache=resolved_main_cache,
+                        )
+                    expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1)
 
             output = self.projections["o_proj"](expanded.reshape(rows, self.heads * V_HEAD_DIM))
             return output, topk_indices, selected_lengths
@@ -1436,6 +1628,11 @@ class PreparedGlm54MLA:
         # Bound (non-functional) execution writes into caller-owned MLAScratch.
         if extra_cache is not None:
             raise ValueError("bound PreparedGlm54MLA does not support per-call extra_cache override; call functional()")
+        if linear_latent_cache is not None or linear_index_cache is not None:
+            raise ValueError(
+                "bound PreparedGlm54MLA does not support per-call linear_latent_cache/linear_index_cache overrides; "
+                "call functional()"
+            )
         s = self.scratch
         if s is None:
             raise RuntimeError("bound PreparedGlm54MLA requires active MLAScratch")

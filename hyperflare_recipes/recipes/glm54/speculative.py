@@ -97,6 +97,9 @@ class SpeculativePreparation:
         self.dcp_shards = None if dcp is None else dcp.shards
         self.max_cache_pages = max_cache_pages
         self.page_tokens = pool.page_tokens
+        self.dcp = dcp
+        self.dcp_size = 1 if dcp is None else int(dcp.dcp_size)
+        self.dcp_rank = None if dcp is None else dcp.rank_tensor
         first_loop = next(iter(pool.decoder.loop_layers.values()), None)
         self.loop_swa_window = LOOP_SWA_WINDOW if first_loop is None else int(first_loop.window_tokens)
         blocks = int(inputs.page_tables.shape[1])
@@ -125,7 +128,7 @@ class SpeculativePreparation:
                 device,
                 page_tokens=self.page_tokens,
                 moe=True,
-                dcp_degree=1 if dcp is None else int(dcp.degree),
+                dcp_size=self.dcp_size if dcp is None else int(getattr(dcp, "dcp_size", getattr(dcp, "degree", 1))),
             )
 
         self.scratch = scratch
@@ -249,6 +252,8 @@ class PreparedPrefill:
             page_tokens=o.page_tokens,
             mrope_positions=draft_mrope,
             dcp_shards=o.dcp_shards,
+            dcp_rank=o.dcp_rank,
+            dcp_size=o.dcp_size,
         )
         self.absorb.absorb(metadata)
         return target
@@ -320,6 +325,8 @@ class PreparedSpeculativeDecode:
             mode="speculative",
             shard=o.weights.shard,
             pool=o.pool,
+            dcp_rank=o.dcp_rank,
+            dcp_size=o.dcp_size,
             verification_width=w,
             dcp_shards=o.dcp_shards,
         )
@@ -720,6 +727,8 @@ class PreparedSpeculativeDecode:
                 page_tokens=o.page_tokens,
                 mrope_delta=mrope_delta,
                 dcp_shards=o.dcp_shards,
+                dcp_rank=o.dcp_rank,
+                dcp_size=o.dcp_size,
             )
             if share_mtp_index and i == 0:
                 hidden, logits, step_topk = self.draft(draft_metadata, return_topk=True)
@@ -733,7 +742,9 @@ class PreparedSpeculativeDecode:
                 step_topk = (req_topk[0][req_of_tok], req_topk[1][req_of_tok])
                 step_topk = _append_draft_slot(
                     step_topk,
-                    draft_metadata.indexed.token_slots,
+                    draft_metadata.indexed.positions
+                    if o.dcp_size > 1
+                    else draft_metadata.indexed.token_slots,
                     tok_active,
                     step_index=i,
                 )
@@ -836,6 +847,8 @@ class PreparedSpeculativeDecode:
             paged_swa=o.pool.paged_swa,
             swa_blocks=self.swa_blocks,
             dcp_shards=o.dcp_shards,
+            dcp_rank=o.dcp_rank,
+            dcp_size=o.dcp_size,
         )
         gd = getattr(target, "grammar_delivery", None)
         cu_i32 = metadata.indexed.query_start_loc[:b]
@@ -929,6 +942,8 @@ class PreparedSpeculativeDecode:
             page_tokens=o.page_tokens,
             mrope_delta=mrope_delta,
             dcp_shards=o.dcp_shards,
+            dcp_rank=o.dcp_rank,
+            dcp_size=o.dcp_size,
         )
         self.absorb.absorb(absorb_metadata)
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
+import gc
 import hashlib
 import json
 import os
@@ -67,8 +68,13 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.progress import phase
 
 from .batch import BatchInputs, PreparedBatch
+from hyperflare_recipes.components.collectives import (
+    capture_collective_target as _capture_collective_target,
+    release_preparation_session_owners,
+)
+
 from .contract import PAGE_RECORDS, prepare as prepare_contract
-from .dcp import (
+from .dcp_tp6 import (
     DCP_SLICE_ROWS,
     DCP_TOPK_MAX_ROWS,
     DCPShards,
@@ -77,6 +83,8 @@ from .dcp import (
     align_dcp_context,
     subgroup_head_widths,
 )
+from .dcp import DCP_DEGREE, DCP_PAGE_TOKENS, Glm54DcpContext, validate_dcp_topology
+
 from .frontend import chat_template_asset
 from .generation import PreparedGeneration
 from .indexer import INDEX_TOPK
@@ -123,6 +131,8 @@ def _default_parameters() -> Glm54Parameters:
         RECIPE.parameters.without_speculation(),
         max_concurrency=4,
     )
+
+
 
 
 def _capture_trial_graphs(
@@ -236,6 +246,15 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.vocabulary_parallel_sampling
 
     @property
+    def dcp(self) -> bool:
+        return self.parameters.dcp
+
+    @property
+    def dcp_size(self) -> int:
+        return DCP_DEGREE if self.dcp else 1
+
+
+    @property
     def tiered_moe_offload(self):
         return self.parameters.tiered_moe_offload
 
@@ -329,6 +348,23 @@ class PreparationConfig(BasePreparationConfig):
         for name in ("context", "prefill_chunk_size", "max_active", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
                 raise TypeError(f"{name} must be an integer")
+        if self.dcp:
+            from types import SimpleNamespace
+
+            gpus = ()
+            if torch.cuda.is_available():
+                count = torch.cuda.device_count()
+                if all(d < count for d in self.devices):
+                    gpus = tuple(
+                        SimpleNamespace(capability=torch.cuda.get_device_capability(d), index=d)
+                        for d in self.devices
+                    )
+            validate_dcp_topology(
+                world_size=len(self.devices),
+                multi_host=bool(self.hosts) or self.roce_ring or self.roce_chain,
+                gpus=gpus,
+                paged_swa=self.paged_swa,
+            )
         max_context = align_dcp_context(1_048_576, self.page_tokens)
         if not self.page_tokens <= self.context <= max_context or self.context % self.page_tokens:
             raise ValueError(
@@ -398,7 +434,9 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def page_tokens(self) -> int:
-        """Logical tokens per KV page (64 for DCP=1, 192 for DCP=3)."""
+        """Logical tokens per KV page (64 replicated, 192 DCP=3, 256 DCP=4)."""
+        if self.dcp:
+            return DCP_PAGE_TOKENS
         return PAGE_RECORDS * self.dcp_degree
 
     @property
@@ -650,13 +688,15 @@ def prepare_rank(
     vocab_first, vocab_last = shard.padded_partition(vocab_size, alignment=64)
     local_vocab = vocab_last - vocab_first
 
-    # GLM-5.4 attention, indexer, batch metadata, and stack operate on replicated 64-record KV planes.
+    # GLM-5.4 uses replicated 64-record KV planes by default or interleaved 256-token superpages under DCP=4.
+    dcp_size = config.dcp_size
     page_tokens = config.page_tokens
     dcp_degree = config.dcp_degree
     virtual_pages = None
     collective = prefill_collective = vocabulary_collective = None
     sampling_collective = logprob_collective = None
     dcp_context: Glm54DCPContext | None = None
+    dcp_ctx = None
     dcp_cleanup: list[object] = []
     scoring = None
 
@@ -665,6 +705,7 @@ def prepare_rank(
         dcp_items = dcp_context.close_resources() if dcp_context is not None else tuple(dcp_cleanup)
         return (
             scoring,
+            *(dcp_ctx.close_resources() if dcp_ctx is not None else ()),
             *tiered.close_resources(),
             host_embedding if hasattr(host_embedding, "close") else None,
             virtual_pages,
@@ -683,7 +724,7 @@ def prepare_rank(
                 page_tokens=page_tokens,
                 mtp=config.mtp,
                 paged_swa=config.paged_swa,
-                dcp_degree=dcp_degree,
+                dcp_size=dcp_size,
             )
             # Native loading sizes a core's continuation rows and KV pages from the serving host's
             # memory within their virtual extents. A core backs only preparation rows and pages.
@@ -701,7 +742,7 @@ def prepare_rank(
                 page_tokens=page_tokens,
                 mtp=config.mtp,
                 paged_swa=config.paged_swa,
-                dcp_degree=dcp_degree,
+                dcp_size=dcp_size,
             )
             total_device_bytes = torch.cuda.mem_get_info(device)[1]
             max_cache_pages = minimum_across_ranks(total_device_bytes // per_page_bytes, group)
@@ -718,7 +759,7 @@ def prepare_rank(
                 page_tokens=page_tokens,
                 mtp=config.mtp,
                 paged_swa=config.paged_swa,
-                dcp_degree=dcp_degree,
+                dcp_size=dcp_size,
                 storage=core_storage,
                 maximum_pages=max_cache_pages,
                 maximum_rows=max_state_rows if core_storage is not None else None,
@@ -970,6 +1011,16 @@ def prepare_rank(
                 )
             dcp_shards = None if dcp_context is None else dcp_context.shards
 
+            if dcp_ctx is None and dcp_degree == 1 and dcp_size > 1 and group is not None:
+                dcp_ctx = Glm54DcpContext.create(
+                    group=group,
+                    device=device,
+                    max_decode_rows=decode_rows,
+                    max_superpages=blocks,
+                    coordinator=coordinator,
+                    ipc=ipc,
+                )
+
             # PCIeSmP2PAllGather and DCP subgroup runtimes record into CUDA graphs only inside capture().
             capture_collectives = (
                 _CaptureCollectives(
@@ -979,10 +1030,12 @@ def prepare_rank(
                     sampling_collective,
                     logprob_collective,
                     *(dcp_context.capture_collectives() if dcp_context is not None else ()),
+                    *(dcp_ctx.capture_collectives() if dcp_ctx is not None else ()),
                 )
-                if shard.world_size == 6 or use_vp_sampling or dcp_context is not None
+                if shard.world_size == 6 or use_vp_sampling or dcp_context is not None or dcp_ctx is not None
                 else collective
             )
+
 
             tuning_payload = {
                 "config": json.loads((snapshot / "config.json").read_text()),
@@ -997,6 +1050,7 @@ def prepare_rank(
                 "paged_swa": config.paged_swa,
                 "host_embedding": config.host_embedding,
                 "tp6_layout": "period3-align64",
+                **({"dcp": True} if config.dcp else {}),
             }
             forward_namespace = dict(tiered.identity_fields())
             if config.mtp:
@@ -1042,6 +1096,9 @@ def prepare_rank(
                 if _val is not None:
                     tuning_payload[_flag.lower()] = _val
                     forward_namespace[_flag.lower()] = _val
+            if config.dcp:
+                forward_namespace["dcp"] = True
+
             tuning_identity = hashlib.sha256(
                 json.dumps(tuning_payload, sort_keys=True).encode()
             ).hexdigest()
@@ -1074,6 +1131,12 @@ def prepare_rank(
             )
             arena = ScratchArena(device, overlap=config.stream_overlap)
             session.register_scratch(arena)
+            if dcp_ctx is not None:
+                dcp_ctx.kv_reconstruct.declare(
+                    session=session,
+                    coordinator=coordinator,
+                    examples=dcp_ctx.examples,
+                )
 
             forwards, signatures, decoders, scratch, metadata = {}, {}, {}, {}, {}
             buffers = dict(
@@ -1119,7 +1182,7 @@ def prepare_rank(
                 vocab_size=vocab_size,
                 dense_intermediate_size=text_config.intermediate_size,
                 loop_swa_window=text_config.loop_swa_window,
-                dcp_degree=dcp_degree,
+                dcp_size=dcp_size,
             )
             decoder_storage = DecoderScratch.allocate(
                 decode_rows,
@@ -1132,7 +1195,7 @@ def prepare_rank(
                 vocab_size=vocab_size,
                 dense_intermediate_size=text_config.intermediate_size,
                 loop_swa_window=text_config.loop_swa_window,
-                dcp_degree=dcp_degree,
+                dcp_size=dcp_size,
             )
 
             speculation = None
@@ -1158,7 +1221,7 @@ def prepare_rank(
                     sampling_runtime=sampling_collective,
                     logprob_runtime=logprob_collective,
                     sampling_defaults=RECIPE.sampling_defaults,
-                    dcp=dcp_context,
+                    dcp=dcp_context if dcp_context is not None else dcp_ctx,
                 )
                 buffers["draft_page_tables"] = speculation.draft_tables
                 forward_inputs += ("draft_page_tables",)
@@ -1305,7 +1368,7 @@ def prepare_rank(
                                 vision=vision_state if mode == "prefill" else None,
                                 sample=sample,
                                 memory_capacity=pool.memory_capacity,
-                                dcp=dcp_context,
+                                dcp=dcp_context if dcp_context is not None else dcp_ctx,
                             )
                             batch = PreparedBatch(
                                 inputs,
@@ -1314,6 +1377,8 @@ def prepare_rank(
                                 mode=mode,
                                 shard=shard,
                                 pool=pool,
+                                dcp_rank=None if dcp_ctx is None else dcp_ctx.rank_tensor,
+                                dcp_size=dcp_size,
                                 validate_prefill=(
                                     vision_state.validate_prefill
                                     if vision_state is not None and mode == "prefill"
@@ -1480,6 +1545,11 @@ def prepare_rank(
             f"operator scratch={arena.nbytes >> 20} MiB"
         )
         arena.release_preparation()
+        if dcp_ctx is not None:
+            dcp_ctx.release_declaration_examples()
+            release_preparation_session_owners(session)
+            gc.collect()
+            torch.cuda.empty_cache()
 
         stream = torch.cuda.Stream(device=device)
         graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
@@ -1660,6 +1730,7 @@ def prepare_rank(
             "breakdown": breakdown,
             "state_row_bytes": pool.layout.row_bytes,
             "paged_swa": config.paged_swa,
+            "dcp_size": dcp_size,
             "host_embedding": config.host_embedding,
             "online_mxfp8": config.online_mxfp8,
             "compress_expert_scales": config.compress_expert_scales,
@@ -1682,7 +1753,7 @@ def prepare_rank(
         else:
             eos_token_ids = list(weights.config.eos_token_id)
 
-        cache_regions = pool.history_regions(buffers, replicated=(dcp_degree == 1))
+        cache_regions = pool.history_regions(buffers, replicated=(dcp_degree == 1 and dcp_ctx is None))
         buffers["request_pending_token"] = requests.pending_token
         server_config = {
             "identity": identity,
@@ -1749,6 +1820,7 @@ def prepare_rank(
             sampling_collective,
             logprob_collective,
             dcp_context,
+            dcp_ctx,
             coordinator,
             speculation,
             vision_state,

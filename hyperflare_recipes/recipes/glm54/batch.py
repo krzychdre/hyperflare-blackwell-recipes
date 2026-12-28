@@ -17,7 +17,8 @@ from ignition.components.sampling import ERROR, RUNNING, DeviceRequestState
 from ignition.components.state import gather_rows, scatter_rows
 
 from .contract import LOOP_SWA_WINDOW, PAGE_RECORDS, VOCABULARY
-from .indexer import IndexMetadata
+from .dcp import compute_dcp_token_slots
+from .indexer import IndexMetadata, compute_active_width
 from .state import (
     DEFAULT_PAGE_TOKENS,
     MROPE_DELTA_REGION,
@@ -160,6 +161,8 @@ def compute_token_slots(
     *,
     page_tokens: int = DEFAULT_PAGE_TOKENS,
     dcp_shards=None,
+    dcp_rank: int | torch.Tensor | None = None,
+    dcp_size: int = 1,
 ) -> torch.Tensor:
     """Map logical positions to flat physical full-bank cache slots, with -1 for inactive/unowned rows."""
     if dcp_shards is not None and dcp_shards.world > 1:
@@ -168,6 +171,17 @@ def compute_token_slots(
                 f"GLM-5.4 DCP page_tokens ({page_tokens}) disagrees with dcp_shards ({dcp_shards.page_tokens})"
             )
         return dcp_shards.token_slots(positions, block_table, requests)
+    if dcp_size > 1:
+        if dcp_rank is None:
+            raise ValueError("GLM-5.4 DCP token slot mapping requires dcp_rank")
+        return compute_dcp_token_slots(
+            positions,
+            block_table,
+            requests,
+            dcp_rank=dcp_rank,
+            dcp_size=dcp_size,
+            page_tokens=page_tokens,
+        )
     if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_RECORDS != 0:
         raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {PAGE_RECORDS}, got {page_tokens!r}")
     live = positions >= 0
@@ -278,6 +292,8 @@ def pack_speculative_metadata(
     paged_swa: bool = False,
     swa_blocks: int | None = None,
     dcp_shards=None,
+    dcp_rank: int | torch.Tensor | None = None,
+    dcp_size: int = 1,
 ) -> DecoderMetadata:
     """Pack speculative target verification metadata for ``[batch, width]`` candidate tokens.
 
@@ -296,7 +312,7 @@ def pack_speculative_metadata(
     blocks_per_page, _, _ = resolve_page_geometry(
         page_tokens,
         loop_swa_window=loop_swa_window,
-        dcp_degree=dcp_degree,
+        dcp_size=dcp_size,
     )
     capacity = inputs.request_state_rows.shape[0]
     active_bool = active.to(torch.bool)
@@ -324,7 +340,13 @@ def pack_speculative_metadata(
     mrope_positions = mrope_1d.unsqueeze(0).expand(3, tokens).contiguous()
     requests = torch.where(live, row, 0).to(torch.int32)
     token_slots = compute_token_slots(
-        positions, pages, requests, page_tokens=page_tokens, dcp_shards=dcp_shards
+        positions,
+        pages,
+        requests,
+        page_tokens=page_tokens,
+        dcp_shards=dcp_shards,
+        dcp_rank=dcp_rank,
+        dcp_size=dcp_size,
     )
 
     if paged_swa:
@@ -404,6 +426,8 @@ class PreparedBatch:
         page_tokens: int | None = None,
         loop_swa_window: int | None = None,
         paged_swa: bool | None = None,
+        dcp_rank: int | torch.Tensor | None = None,
+        dcp_size: int | None = None,
         verification_width: int = 1,
         validate_prefill=None,
         dcp_shards=None,
@@ -456,15 +480,20 @@ class PreparedBatch:
             first_loop.window_tokens if (loop_swa_window is None and first_loop is not None)
             else (LOOP_SWA_WINDOW if loop_swa_window is None else loop_swa_window)
         )
-        dcp_degree = (
-            int(dcp_shards.world)
-            if dcp_shards is not None
-            else (int(getattr(pool, "dcp_degree", 1)) if pool is not None else 1)
-        )
+        if dcp_shards is not None:
+            resolved_dcp_size = int(dcp_shards.world)
+        elif dcp_size is not None:
+            resolved_dcp_size = int(dcp_size)
+        elif pool is not None:
+            resolved_dcp_size = int(getattr(pool, "dcp_size", getattr(pool, "dcp_degree", 1)))
+        else:
+            resolved_dcp_size = 1
+        if pool is not None and resolved_dcp_size != int(getattr(pool, "dcp_size", getattr(pool, "dcp_degree", 1))):
+            raise ValueError("GLM-5.4 batch dcp_size disagrees with continuation pool")
         blocks_per_page, _, _ = resolve_page_geometry(
             resolved_page_tokens,
             loop_swa_window=resolved_window,
-            dcp_degree=dcp_degree,
+            dcp_size=resolved_dcp_size,
         )
         blocks = inputs.page_tables.shape[1]
         swa_blocks = metadata.indexed.swa_block_table.shape[1]
@@ -508,6 +537,10 @@ class PreparedBatch:
         self.blocks_per_page = blocks_per_page
         self.loop_swa_window = resolved_window
         self.paged_swa = resolved_paged_swa
+        if resolved_dcp_size > 1 and dcp_rank is None:
+            raise ValueError("GLM-5.4 PreparedBatch requires dcp_rank when dcp_size > 1")
+        self.dcp_rank = dcp_rank
+        self.dcp_size = resolved_dcp_size
         self.swa_blocks = swa_blocks
         self.verification_width = verification_width
         self._has_steering = metadata.steering_scale is not None
@@ -661,6 +694,8 @@ class PreparedBatch:
                 paged_swa=self.paged_swa,
                 swa_blocks=self.swa_blocks,
                 dcp_shards=self.dcp_shards,
+                dcp_rank=self.dcp_rank,
+                dcp_size=self.dcp_size,
             )
 
         raw_lengths = (
@@ -736,6 +771,8 @@ class PreparedBatch:
             packed_requests,
             page_tokens=self.page_tokens,
             dcp_shards=self.dcp_shards,
+            dcp_rank=self.dcp_rank,
+            dcp_size=self.dcp_size,
         )
         if self.paged_swa:
             swa_token_slots = token_slots
@@ -766,6 +803,7 @@ class PreparedBatch:
                 valid_mask=live_token,
             )
 
+        active_width = compute_active_width(packed_positions) if self.mode == "prefill" else None
         return DecoderMetadata(
             token_ids=torch.where(live_token, tokens.to(torch.int64), 0),
             sample_indices=(ends - 1).clamp(min=0).to(torch.int64),
@@ -781,6 +819,7 @@ class PreparedBatch:
                 swa_block_table=swa_block_table,
                 num_tokens=ends[-1:].to(torch.int32),
                 num_seqs=b.live_rows.clamp(0, self.rows).to(torch.int32),
+                active_width=active_width,
             ),
             steering_scale=steering_scale,
         )

@@ -70,8 +70,9 @@ class LayerScratch:
         loop_swa_window: int = LOOP_SWA_WINDOW,
         has_indexer: bool = True,
         has_swa: bool = True,
-        dcp_degree: int = 1,
+        dcp_degree: int | None = None,
         empty: bool = False,
+        dcp_size: int = 1,
     ) -> LayerScratch:
         if world_size not in SUPPORTED_WORLD_SIZES:
             raise ValueError(
@@ -101,6 +102,7 @@ class LayerScratch:
             has_swa=has_swa,
             dcp_degree=dcp_degree,
             empty=empty,
+            dcp_size=dcp_size,
         )
         mlp: MLPScratch | MoeScratch = (
             MoeScratch.allocate(tokens, world_size, device)
@@ -191,7 +193,7 @@ class PreparedGlm54DecoderLayer:
         num_valid_tokens: torch.Tensor | None = None,
         reserve_sms: int = 0,
         steering: LayerSteeringV2 | None = None,
-        world_size: int,
+        world_size: int | None = None,
         dcp=None,
         layer_index: int | None = None,
     ) -> None:
@@ -453,6 +455,8 @@ class PreparedGlm54DecoderLayer:
         prev_end_sp: torch.Tensor | None = None,
         end_sp_override: torch.Tensor | None = None,
         skip_kv_recon: bool = False,
+        linear_latent_cache: torch.Tensor | None = None,
+        linear_index_cache: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return self.forward(
             hidden,
@@ -469,6 +473,8 @@ class PreparedGlm54DecoderLayer:
             prev_end_sp=prev_end_sp,
             end_sp_override=end_sp_override,
             skip_kv_recon=skip_kv_recon,
+            linear_latent_cache=linear_latent_cache,
+            linear_index_cache=linear_index_cache,
         )
 
     def forward(
@@ -488,6 +494,8 @@ class PreparedGlm54DecoderLayer:
         prev_end_sp: torch.Tensor | None = None,
         end_sp_override: torch.Tensor | None = None,
         skip_kv_recon: bool = False,
+        linear_latent_cache: torch.Tensor | None = None,
+        linear_index_cache: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run one pre-norm attention + MLP residual step and return ``(hidden, topk, selected_lengths)``."""
         if self._functional:
@@ -506,6 +514,8 @@ class PreparedGlm54DecoderLayer:
                 prev_end_sp=prev_end_sp,
                 end_sp_override=end_sp_override,
                 skip_kv_recon=skip_kv_recon,
+                linear_latent_cache=linear_latent_cache,
+                linear_index_cache=linear_index_cache,
             )
 
             if self.fused_attention_reduce:

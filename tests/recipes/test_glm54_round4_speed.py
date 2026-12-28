@@ -143,3 +143,16 @@ def test_shared_ring_layer_offsets_validation():
     assert offsets == (0, 128 * 82, 2 * 128 * 82)
     # Disjoint storage returns None
     assert _compute_shared_ring_layer_offsets_u64([torch.zeros((4, 128, 656), dtype=torch.uint8) for _ in range(3)]) is None
+
+
+def test_dcp_mla_no_forward_time_sp_attr_pins():
+    from pathlib import Path
+
+    from hyperflare_recipes.recipes.glm54 import dcp as dcp_mod
+    from hyperflare_recipes.recipes.glm54 import mla as mla_mod
+
+    assert hasattr(dcp_mod.PreparedGlm54DCPKVReconstruct, "_reconstruct_range")
+    for mod in (dcp_mod, mla_mod):
+        src = Path(mod.__file__).read_text(encoding="utf-8")
+        for forbidden in ("self.last_start_sp", "self.last_end_sp", "self._last_end_sp"):
+            assert forbidden not in src, f"unexpected forward-time attribute pin {forbidden!r} in {mod.__file__}"

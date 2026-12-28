@@ -753,7 +753,7 @@ class PreparedGlm54MTP:
             normalized,
             metadata.indexed,
             reuse_topk=reuse_topk,
-            return_global_topk=bool(return_topk and self.dcp is not None),
+            return_global_topk=bool(return_topk and self.dcp is not None and not hasattr(self.dcp, "shards")),
         )
 
         if self._functional:

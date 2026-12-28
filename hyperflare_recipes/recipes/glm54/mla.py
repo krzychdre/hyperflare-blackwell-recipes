@@ -997,7 +997,7 @@ class PreparedGlm54MLA:
         )
         builder = (
             None
-            if (self.dcp is not None and self.mode == "decode")
+            if dcp_decode
             else (
                 swa_slot_builder
                 if swa_slot_builder is not None
@@ -1349,7 +1349,7 @@ class PreparedGlm54MLA:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.cache_only:
             raise RuntimeError("cache_only PreparedGlm54MLA only supports absorb()")
-        if not self._functional and self.dcp is not None:
+        if not self._functional and self.dcp is not None and not hasattr(self.dcp, "shards"):
             raise RuntimeError(
                 "DCP PreparedGlm54MLA requires functional() execution; bound forward() is unsupported"
             )
@@ -1357,7 +1357,7 @@ class PreparedGlm54MLA:
             raise ValueError(
                 "linear_latent_cache and linear_index_cache overrides require functional() execution"
             )
-        if self.dcp is not None and self.mode == "prefill":
+        if self.dcp is not None and not hasattr(self.dcp, "shards") and self.mode == "prefill":
             if linear_latent_cache is None or (
                 self.indexer is not None and linear_index_cache is None
             ):

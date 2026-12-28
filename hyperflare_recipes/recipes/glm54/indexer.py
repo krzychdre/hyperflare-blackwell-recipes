@@ -961,11 +961,11 @@ class PreparedGlm54Indexer:
         linear_index_cache: torch.Tensor | None = None,
         linear_page_table: torch.Tensor | None = None,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], IndexScratch | None]:
-        if self.dcp is not None and self.mode == "decode":
+        if self.dcp is not None and not hasattr(self.dcp, "shards") and self.mode == "decode":
             raise RuntimeError(
                 "DCP decode PreparedGlm54Indexer requires score_local_dcp() + merge_dcp(), not forward()"
             )
-        if self.dcp is not None and self.mode == "prefill":
+        if self.dcp is not None and not hasattr(self.dcp, "shards") and self.mode == "prefill":
             if not self._functional:
                 raise ValueError(
                     "DCP prefill PreparedGlm54Indexer requires functional() mode with "
@@ -1056,7 +1056,6 @@ class PreparedGlm54Indexer:
                         page_table[start:end],
                         cache_lengths[start:end],
                         active_width,
-                        None,
                         cache=recon_cache,
                     )
                     if self._sm103:
@@ -1082,7 +1081,6 @@ class PreparedGlm54Indexer:
                         page_table[start:end],
                         cache_lengths[start:end],
                         active_width,
-                        None,
                         cache=flat_cache,
                     )
                     id_chunks.append(sel_ids)

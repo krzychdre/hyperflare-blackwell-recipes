@@ -909,7 +909,7 @@ class PreparedGlm54MLA:
             sel_in = scratch.selected_indices[:attn_rows] if use_dcp_exchange else scratch.selected_indices
             vis_in = scratch.visible[:attn_rows] if use_dcp_exchange else scratch.visible
             sel_len_in = scratch.selected_lengths[:attn_rows] if use_dcp_exchange else scratch.selected_lengths
-            lse_kwargs = dict(return_lse=True, lse_scale="natural") if use_dcp_exchange else {}
+            lse_kwargs = dict(lse_scale="natural") if use_dcp_exchange else {}
             if getattr(self, "_dcp_recon_prefill", False):
                 assert self.dcp is not None
                 attn_cache = self.dcp.latent_recon_view(self._recon_max_superpages)
@@ -932,7 +932,7 @@ class PreparedGlm54MLA:
                 model_type=sparse_mla.ModelType.GLM_NSA,
                 cache_record_bytes=LATENT_RECORD_BYTES,
                 has_extra_cache=False,
-                return_lse=dcp_decode,
+                return_lse=(dcp_decode or use_dcp_exchange),
                 mode=sparse_mode,
                 **lse_kwargs,
             )
@@ -975,7 +975,7 @@ class PreparedGlm54MLA:
             has_extra_cache=True,
             max_extra_width=max_extra_width,
             extra_page_size=extra_page_size,
-            return_lse=dcp_decode,
+            return_lse=(dcp_decode or use_dcp_exchange),
             mode=sparse_mode,
             **lse_kwargs,
         )

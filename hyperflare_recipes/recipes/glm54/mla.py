@@ -1363,7 +1363,7 @@ class PreparedGlm54MLA:
                 assert self.dcp is not None and self.dcp_kv_recon is not None
                 recon_view = self.dcp.latent_recon_view(self._recon_max_superpages)
                 if not skip_kv_recon:
-                    _, self._last_end_sp = self.dcp_kv_recon.reconstruct_full(
+                    self.dcp_kv_recon.reconstruct_full(
                         self.cache,
                         metadata.block_table[:1],
                         metadata.positions,

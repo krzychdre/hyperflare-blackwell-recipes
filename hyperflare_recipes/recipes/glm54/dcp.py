@@ -680,8 +680,46 @@ class PreparedGlm54DCPKVReconstruct:
         )
         self.handle = next(_RECON_HANDLES)
         _RECON_OWNERS[self.handle] = self
-        self.last_start_sp: torch.Tensor | None = None
-        self.last_end_sp: torch.Tensor | None = None
+
+    def _reconstruct_range(
+        self,
+        cache: torch.Tensor,
+        page_table: torch.Tensor,
+        positions: torch.Tensor,
+        dst: torch.Tensor,
+        *,
+        dependencies: tuple[torch.Tensor, ...] = (),
+        start_sp: torch.Tensor | None = None,
+        end_sp: torch.Tensor | None = None,
+        prev_end_sp: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Reconstruct ``[start_sp, end_sp)`` into linear ``dst`` and return ``(dst, start_sp, end_sp)``."""
+        pt = page_table[:1] if int(page_table.shape[0]) > 1 else page_table
+        if positions.numel() == 0:
+            z = torch.zeros((1,), dtype=torch.int32, device=cache.device)
+            return dst, (z if start_sp is None else start_sp), (z if end_sp is None else end_sp)
+        if end_sp is not None:
+            start_t = torch.zeros((1,), dtype=torch.int32, device=cache.device) if start_sp is None else start_sp
+            end_t = end_sp
+        else:
+            start_t, end_t = _compute_sp_bounds(
+                positions,
+                page_tokens=self.page_tokens,
+                max_superpages=self.max_superpages,
+                prev_end_sp=prev_end_sp,
+            )
+            if start_sp is not None:
+                start_t = start_sp
+        _glm54_dcp_kv_reconstruct_op(
+            cache,
+            pt,
+            dst,
+            start_t,
+            end_t,
+            [*dependencies, cache, pt, start_t, end_t],
+            self.handle,
+        )
+        return dst, start_t, end_t
 
     def reconstruct_full(
         self,
@@ -696,36 +734,17 @@ class PreparedGlm54DCPKVReconstruct:
         prev_end_sp: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Reconstruct ``[start_sp, end_sp)`` into linear ``dst`` and return ``(dst, end_sp)``."""
-        pt = page_table[:1] if int(page_table.shape[0]) > 1 else page_table
-        if positions.numel() == 0:
-            z = torch.zeros((1,), dtype=torch.int32, device=cache.device)
-            self.last_start_sp = z if start_sp is None else start_sp
-            self.last_end_sp = z if end_sp is None else end_sp
-            return dst, self.last_end_sp
-        if end_sp is not None:
-            start_t = torch.zeros((1,), dtype=torch.int32, device=cache.device) if start_sp is None else start_sp
-            end_t = end_sp
-        else:
-            start_t, end_t = _compute_sp_bounds(
-                positions,
-                page_tokens=self.page_tokens,
-                max_superpages=self.max_superpages,
-                prev_end_sp=prev_end_sp,
-            )
-            if start_sp is not None:
-                start_t = start_sp
-        self.last_start_sp = start_t
-        self.last_end_sp = end_t
-        _glm54_dcp_kv_reconstruct_op(
+        dst_out, _, end_t = self._reconstruct_range(
             cache,
-            pt,
+            page_table,
+            positions,
             dst,
-            start_t,
-            end_t,
-            [*dependencies, cache, pt, start_t, end_t],
-            self.handle,
+            dependencies=dependencies,
+            start_sp=start_sp,
+            end_sp=end_sp,
+            prev_end_sp=prev_end_sp,
         )
-        return dst, end_t
+        return dst_out, end_t
 
 
 @triton.jit
@@ -941,7 +960,7 @@ class PreparedGlm54DCPIndexReconstruct:
         dependencies: tuple[torch.Tensor, ...] = (),
         prev_end_sp: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        raw_2d, end_sp = self.gather.reconstruct_full(
+        raw_2d, start_sp, end_sp = self.gather._reconstruct_range(
             cache,
             page_table,
             positions,
@@ -949,10 +968,6 @@ class PreparedGlm54DCPIndexReconstruct:
             dependencies=dependencies,
             prev_end_sp=prev_end_sp,
         )
-        start_sp = self.gather.last_start_sp
-        if start_sp is None:
-            start_sp = torch.zeros((1,), dtype=torch.int32, device=raw_2d.device)
-        self.last_end_sp = end_sp
         planar_2d = planar_dst.view(int(planar_dst.shape[0]), -1) if planar_dst.ndim == 3 else planar_dst
         if raw_2d.is_cuda:
             _glm54_uninterleave_planar_index_op(

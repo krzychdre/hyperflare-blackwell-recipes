@@ -34,13 +34,15 @@ SUPPORTED_DCP_DEGREES: tuple[int, ...] = (1, 3)
 # Prefill DCP=3 now uses active-KV / active-index reconstruction; these bounds size decode-only IPC slabs.
 DCP_SLICE_ROWS: int = 64
 DCP_TOPK_MAX_ROWS: int = 64
-# Small-M fused P2P DCP Top-K merge threshold (flashinfer#821): 1 kernel instead of stage+radix+allgather.
-DCP_FUSED_TOPK_MAX_ROWS: int = 16
-# Zero-scatter deduplicated DCP KV gather slab capacity (flashinfer#822): 24 * 2048 = 49,152 unique tokens
-# (~30.75 MiB/slot, ~61.5 MiB ping-pong Memory::Peer), with zero-overflow fallback to full KV recon.
-DCP_KV_GATHER_MAX_ROWS: int = 24
+# Small-M fused P2P DCP Top-K merge threshold (flashinfer#821): hardware-gated on TP6 (GPU 3 Gen5 x4):
+# rows=1 is 1.03x faster (23.8->23.4 us), whereas rows>=2 regresses (0.93x..0.56x) vs PreparedOwnerTopK.
+DCP_FUSED_TOPK_MAX_ROWS: int = 1
+# Zero-scatter deduplicated DCP KV gather slab capacity (flashinfer#822): 32 * 2048 = 65,536 unique tokens
+# (~41.0 MiB/slot, ~82.0 MiB ping-pong Memory::Peer), with zero-overflow fallback to full KV recon.
+DCP_KV_GATHER_MAX_ROWS: int = 32
 DCP_KV_GATHER_MAX_UNIQUE: int = DCP_KV_GATHER_MAX_ROWS * 2048
-DCP_DEDUP_MAX_ROWS: int = 1024
+# Covers prefill 64/128/256/512/1024 + both halves of pipelined prefill 2048 (1024) and 4096 (2048).
+DCP_DEDUP_MAX_ROWS: int = 2048
 _DEDUP_SINGLE_TILE_ROWS: int = 512
 
 # GLM-5.4 index page layout: 64 records/page, planar [64*128 B FP8 data | 64*4 B FP32 scales].

@@ -45,10 +45,10 @@ def _expected_key(global_tok: int, page_table_row: list[int], world: int = 3) ->
 
 
 def test_round7_constants_and_context_lifecycle():
-    assert DCP_FUSED_TOPK_MAX_ROWS == 16
-    assert DCP_KV_GATHER_MAX_ROWS == 24
-    assert DCP_KV_GATHER_MAX_UNIQUE == 24 * 2048
-    assert DCP_DEDUP_MAX_ROWS == 1024
+    assert DCP_FUSED_TOPK_MAX_ROWS == 1
+    assert DCP_KV_GATHER_MAX_ROWS == 32
+    assert DCP_KV_GATHER_MAX_UNIQUE == 32 * 2048
+    assert DCP_DEDUP_MAX_ROWS == 2048
 
     class _FusedTopKStub:
         def fused_merge(self, *a, **kw):
@@ -191,7 +191,7 @@ def test_round7_fused_small_m_topk_selection():
         coordinator=None,
     )
     op = PreparedGlm54DCPTopK(
-        rows=8,
+        rows=1,
         topk=32,
         group_records=GROUP_TOKENS,
         dcp=ctx,
@@ -200,12 +200,12 @@ def test_round7_fused_small_m_topk_selection():
         device="cpu",
     )
     assert op._use_fused_merge is True
-    ids = torch.arange(8 * 32, dtype=torch.int32).view(8, 32)
-    scores = torch.zeros((8, 32), dtype=torch.float32)
-    active = torch.ones((8,), dtype=torch.bool)
+    ids = torch.arange(32, dtype=torch.int32).view(1, 32)
+    scores = torch.zeros((1, 32), dtype=torch.float32)
+    active = torch.ones((1,), dtype=torch.bool)
     out = op(ids, scores, active)
     assert torch.equal(out, ids)
-    assert calls == [((8, 32), GROUP_TOKENS, None)]
+    assert calls == [((1, 32), GROUP_TOKENS, None)]
 
 
 def test_round7_kv_gather_cpu_end_to_end():

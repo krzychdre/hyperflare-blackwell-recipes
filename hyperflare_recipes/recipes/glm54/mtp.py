@@ -555,6 +555,8 @@ class PreparedGlm54MTP:
                 coordinator=coordinator,
                 session=session,
                 name=f"{name}.attention_reduce_norm",
+                round_before_weight=True,
+                use_pdl=True,
             )
         else:
             self.attention_reduce = PreparedAllReduce(
@@ -594,6 +596,8 @@ class PreparedGlm54MTP:
                 coordinator=coordinator,
                 session=session,
                 name=f"{name}.mlp_reduce_norm",
+                round_before_weight=True,
+                use_pdl=True,
                 input_addend=scratch.moe.shared.output,
             )
         else:

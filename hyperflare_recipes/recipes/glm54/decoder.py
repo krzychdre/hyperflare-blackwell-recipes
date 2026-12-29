@@ -268,6 +268,8 @@ class PreparedGlm54DecoderLayer:
                 coordinator=coordinator,
                 session=session,
                 name=f"{name}.attention_reduce_norm",
+                round_before_weight=True,
+                use_pdl=True,
             )
         else:
             self.attention_reduce = PreparedAllReduce(
@@ -457,7 +459,10 @@ class PreparedGlm54DecoderLayer:
         skip_kv_recon: bool = False,
         linear_latent_cache: torch.Tensor | None = None,
         linear_index_cache: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        prev_dedup=None,
+        extra_deps: tuple[torch.Tensor, ...] = (),
+        return_dedup: bool = False,
+    ):
         return self.forward(
             hidden,
             metadata,
@@ -475,6 +480,9 @@ class PreparedGlm54DecoderLayer:
             skip_kv_recon=skip_kv_recon,
             linear_latent_cache=linear_latent_cache,
             linear_index_cache=linear_index_cache,
+            prev_dedup=prev_dedup,
+            extra_deps=extra_deps,
+            return_dedup=return_dedup,
         )
 
     def forward(
@@ -496,12 +504,15 @@ class PreparedGlm54DecoderLayer:
         skip_kv_recon: bool = False,
         linear_latent_cache: torch.Tensor | None = None,
         linear_index_cache: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        prev_dedup=None,
+        extra_deps: tuple[torch.Tensor, ...] = (),
+        return_dedup: bool = False,
+    ):
         """Run one pre-norm attention + MLP residual step and return ``(hidden, topk, selected_lengths)``."""
         if self._functional:
             norm_in = torch.empty_like(hidden)
             rms_norm(hidden, self.input_layernorm_weight, norm_in, self.eps, round_before_weight=True)
-            attn_partial, topk_indices, selected_lengths = self.attention(
+            attn_res = self.attention(
                 norm_in,
                 metadata,
                 prev_topk_indices=prev_topk_indices,
@@ -516,7 +527,15 @@ class PreparedGlm54DecoderLayer:
                 skip_kv_recon=skip_kv_recon,
                 linear_latent_cache=linear_latent_cache,
                 linear_index_cache=linear_index_cache,
+                prev_dedup=prev_dedup,
+                extra_deps=extra_deps,
+                return_dedup=return_dedup,
             )
+            if return_dedup:
+                attn_partial, topk_indices, selected_lengths, dedup_bundle = attn_res
+            else:
+                attn_partial, topk_indices, selected_lengths = attn_res
+                dedup_bundle = None
 
             if self.fused_attention_reduce:
                 residual = hidden
@@ -574,6 +593,8 @@ class PreparedGlm54DecoderLayer:
                         else self.mlp_reduce(mlp_partial)
                     )
                     out = residual + mlp_out
+            if return_dedup:
+                return out, topk_indices, selected_lengths, dedup_bundle
             return out, topk_indices, selected_lengths
 
         s = self.scratch

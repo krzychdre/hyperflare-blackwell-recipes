@@ -29,7 +29,15 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 
 from .contract import LATENT_RECORD_BYTES, LOOP_SWA_WINDOW, PAGE_RECORDS
-from .dcp_tp6 import DCP_SLICE_ROWS, PreparedGlm54DCPKVReconstruct, subgroup_head_widths
+from .dcp_tp6 import (
+    DCPDedupBundle,
+    DCP_DEDUP_MAX_ROWS,
+    DCP_SLICE_ROWS,
+    PreparedGlm54DCPKVGather,
+    PreparedGlm54DCPKVReconstruct,
+    _compute_sp_bounds,
+    subgroup_head_widths,
+)
 from .indexer import (
     INDEX_HEAD_DIM,
     INDEX_K_NORM_EPS,
@@ -483,8 +491,14 @@ class PreparedGlm54MLA:
             and getattr(dcp, "kv_reconstruct", None) is not None
             and getattr(dcp, "recon_buffer", None) is not None
         )
+        self._dcp_dedup_prefill = bool(
+            self._dcp_recon_prefill
+            and getattr(dcp, "kv_gather", None) is not None
+            and rows <= DCP_DEDUP_MAX_ROWS
+        )
         self._recon_max_superpages: int = int(metadata.block_table.shape[1]) if self._dcp_recon_prefill else 0
         self.dcp_kv_recon: PreparedGlm54DCPKVReconstruct | None = None
+        self.dcp_kv_gather: PreparedGlm54DCPKVGather | None = None
         self.layer_index = layer_index
         self.dcp_head_widths: tuple[int, ...] | None = None
         self.dcp_total_heads: int = heads
@@ -749,6 +763,16 @@ class PreparedGlm54MLA:
                 name=f"{name}.dcp_kv_recon",
                 device=device,
             )
+            if self._dcp_dedup_prefill:
+                self.dcp_kv_gather = PreparedGlm54DCPKVGather(
+                    rows=rows,
+                    topk=INDEX_TOPK,
+                    max_superpages=self._recon_max_superpages,
+                    world_size=dcp.shards.world,
+                    dcp=dcp,
+                    session=session,
+                    device=device,
+                )
         elif dcp is not None and hasattr(dcp, 'shards'):
             resolved_layer = getattr(module, "layer_idx", None) if layer_index is None else layer_index
             if resolved_layer is None:
@@ -1077,8 +1101,10 @@ class PreparedGlm54MLA:
         view.blocks_per_page = self.blocks_per_page
         view.dcp = self.dcp
         view._dcp_recon_prefill = self._dcp_recon_prefill
+        view._dcp_dedup_prefill = self._dcp_dedup_prefill
         view._recon_max_superpages = self._recon_max_superpages
         view.dcp_kv_recon = self.dcp_kv_recon
+        view.dcp_kv_gather = self.dcp_kv_gather
         view.layer_index = self.layer_index
         view.dcp_head_widths = self.dcp_head_widths
         view.dcp_total_heads = self.dcp_total_heads
@@ -1309,7 +1335,10 @@ class PreparedGlm54MLA:
         linear_latent_cache: torch.Tensor | None = None,
         linear_index_cache: torch.Tensor | None = None,
         return_global_topk: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        prev_dedup: DCPDedupBundle | None = None,
+        extra_deps: tuple[torch.Tensor, ...] = (),
+        return_dedup: bool = False,
+    ):
         return self.forward(
             source,
             metadata,
@@ -1326,6 +1355,9 @@ class PreparedGlm54MLA:
             linear_latent_cache=linear_latent_cache,
             linear_index_cache=linear_index_cache,
             return_global_topk=return_global_topk,
+            prev_dedup=prev_dedup,
+            extra_deps=extra_deps,
+            return_dedup=return_dedup,
         )
 
     def forward(
@@ -1346,7 +1378,10 @@ class PreparedGlm54MLA:
         linear_latent_cache: torch.Tensor | None = None,
         linear_index_cache: torch.Tensor | None = None,
         return_global_topk: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        prev_dedup: DCPDedupBundle | None = None,
+        extra_deps: tuple[torch.Tensor, ...] = (),
+        return_dedup: bool = False,
+    ):
         if self.cache_only:
             raise RuntimeError("cache_only PreparedGlm54MLA only supports absorb()")
         if not self._functional and self.dcp is not None and not hasattr(self.dcp, "shards"):
@@ -1563,7 +1598,50 @@ class PreparedGlm54MLA:
                     if (tp6_dcp and not self._dcp_recon_prefill)
                     else (metadata.positions + 1).clamp_min(0).to(torch.int32)
                 )
-                if self._dcp_recon_prefill:
+                dedup_bundle: DCPDedupBundle | None = None
+                attn_topk_indices = topk_indices
+                if self._dcp_dedup_prefill:
+                    assert self.dcp is not None and self.dcp_kv_recon is not None and self.dcp_kv_gather is not None
+                    if prev_dedup is not None and (self.dual_bank or self.indexer is None or reuse_topk is not None):
+                        dedup_bundle = prev_dedup
+                    else:
+                        dedup_bundle = self.dcp_kv_gather.compact(topk_indices, metadata.block_table[:1])
+                    recon_view = self.dcp.latent_recon_view(self._recon_max_superpages)
+                    if not skip_kv_recon:
+                        self.dcp_kv_gather.gather_to_recon(
+                            self.cache,
+                            dedup_bundle,
+                            recon_view,
+                            dependencies=(
+                                *extra_deps,
+                                latent,
+                                k_pe,
+                                dedup_bundle.effective_topk,
+                                selected_lengths,
+                            ),
+                        )
+                        zero_sp = torch.zeros((1,), dtype=torch.int32, device=device)
+                        if end_sp_override is not None:
+                            full_end = end_sp_override
+                        else:
+                            _, full_end = _compute_sp_bounds(
+                                metadata.positions,
+                                page_tokens=self.dcp_kv_recon.page_tokens,
+                                max_superpages=self._recon_max_superpages,
+                            )
+                        cond_end = torch.where(dedup_bundle.overflow, full_end, zero_sp)
+                        self.dcp_kv_recon.reconstruct_full(
+                            self.cache,
+                            metadata.block_table[:1],
+                            metadata.positions,
+                            recon_view,
+                            dependencies=(recon_view, dedup_bundle.overflow, cond_end),
+                            start_sp=zero_sp,
+                            end_sp=cond_end,
+                        )
+                    resolved_main_cache = recon_view
+                    attn_topk_indices = dedup_bundle.effective_topk
+                elif self._dcp_recon_prefill:
                     assert self.dcp is not None and self.dcp_kv_recon is not None
                     recon_view = self.dcp.latent_recon_view(self._recon_max_superpages)
                     if not skip_kv_recon:
@@ -1572,7 +1650,7 @@ class PreparedGlm54MLA:
                             metadata.block_table[:1],
                             metadata.positions,
                             recon_view,
-                            dependencies=(topk_indices, selected_lengths),
+                            dependencies=(*extra_deps, topk_indices, selected_lengths),
                             end_sp=end_sp_override,
                             prev_end_sp=prev_end_sp,
                         )
@@ -1585,7 +1663,7 @@ class PreparedGlm54MLA:
                 if tp6_dcp and not self._dcp_recon_prefill:
                     attended = self._attend_dcp_functional(
                         absorbed_query,
-                        topk_indices,
+                        attn_topk_indices,
                         visible,
                         selected_lengths,
                         resolved_extra_cache=resolved_extra_cache,
@@ -1597,7 +1675,7 @@ class PreparedGlm54MLA:
                     if self.dual_bank:
                         expanded = self.attention.attend_and_expand(
                             absorbed_query,
-                            topk_indices,
+                            attn_topk_indices,
                             visible,
                             selected_lengths,
                             self.value_expansion.weight,
@@ -1609,7 +1687,7 @@ class PreparedGlm54MLA:
                     else:
                         expanded = self.attention.attend_and_expand(
                             absorbed_query,
-                            topk_indices,
+                            attn_topk_indices,
                             visible,
                             selected_lengths,
                             self.value_expansion.weight,
@@ -1619,7 +1697,7 @@ class PreparedGlm54MLA:
                     if self.dual_bank:
                         attended = self.attention(
                             absorbed_query,
-                            topk_indices,
+                            attn_topk_indices,
                             visible,
                             selected_lengths,
                             cache=resolved_main_cache,
@@ -1630,7 +1708,7 @@ class PreparedGlm54MLA:
                     else:
                         attended = self.attention(
                             absorbed_query,
-                            topk_indices,
+                            attn_topk_indices,
                             visible,
                             selected_lengths,
                             cache=resolved_main_cache,
@@ -1638,6 +1716,8 @@ class PreparedGlm54MLA:
                     expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1)
 
             output = self.projections["o_proj"](expanded.reshape(rows, self.heads * V_HEAD_DIM))
+            if return_dedup:
+                return output, topk_indices, selected_lengths, dedup_bundle
             return output, topk_indices, selected_lengths
 
         # Bound (non-functional) execution writes into caller-owned MLAScratch.

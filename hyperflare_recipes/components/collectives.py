@@ -2292,10 +2292,15 @@ def _all_reduce_rmsnorm(source: torch.Tensor, residual: torch.Tensor, weight: to
                        output: torch.Tensor, handle: int, input_addend: torch.Tensor | None = None,
                        group_weights: torch.Tensor | None = None, group_ids: torch.Tensor | None = None) -> None:
     owner = _OWNERS[handle]
+    extra = {}
+    if getattr(owner, "round_before_weight", False):
+        extra["round_before_weight"] = True
+    if getattr(owner, "use_pdl", False):
+        extra["use_pdl"] = True
     owner.runtime.all_reduce_fused_add_rms_norm(source, residual, weight, owner.eps, plan=owner.plan,
         out=output, residual_out=residual, zero_centered=owner.zero_centered, reduction_dtype=owner.reduction_dtype,
         input_addend=input_addend, group_weights=group_weights, group_ids=group_ids,
-        group_id_limit=owner.group_id_limit)
+        group_id_limit=owner.group_id_limit, **extra)
 
 
 @_all_reduce_rmsnorm.register_fake
@@ -2331,7 +2336,8 @@ class PreparedAllReduceRMSNorm:
                 and 0 < source.numel() * source.element_size() <= runtime.max_size)
 
     def __init__(self, source, residual, weight, output, *, eps, runtime, session, coordinator, name,
-                 zero_centered=False, reduction_dtype=None, input_addend=None):
+                 zero_centered=False, round_before_weight=False, use_pdl=False,
+                 reduction_dtype=None, input_addend=None):
         import torch.distributed as dist
         from b12x.comm.pcie import oneshot_prepare_fused_call as _prepare_fused_call
 
@@ -2346,9 +2352,16 @@ class PreparedAllReduceRMSNorm:
         self.group_id_limit = 0 if grouped is None else grouped.id_limit
         source = source if grouped is None else grouped.values
         self.eps, self.zero_centered, self.reduction_dtype = eps, zero_centered, reduction_dtype
+        self.round_before_weight = bool(round_before_weight)
+        self.use_pdl = bool(use_pdl)
+        plan_extra = {}
+        if self.round_before_weight:
+            plan_extra["round_before_weight"] = True
+        if self.use_pdl:
+            plan_extra["use_pdl"] = True
         self.plan = runtime.plan(source, operation="all_reduce_fused_add_rms_norm", residual=residual,
             weight=weight, out=output, residual_out=residual, zero_centered=zero_centered, reduction_dtype=reduction_dtype,
-            input_addend=input_addend, **group_arguments)
+            input_addend=input_addend, **plan_extra, **group_arguments)
         ranks = tuple(dist.get_process_group_ranks(runtime.exchange_group))
         declare(session, (self.plan.request(name=name,
             prepare_call=lambda state: _prepare_fused_call(state, inp=source, residual=residual, weight=weight,

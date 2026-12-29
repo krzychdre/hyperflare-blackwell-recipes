@@ -331,8 +331,11 @@ def _stage(local_indices: torch.Tensor, local_scores: torch.Tensor,
     if (indices.data_ptr() != operation.indices.data_ptr()
             or scores.data_ptr() != operation.scores.data_ptr()):
         raise ValueError("candidate-stage outputs must alias the reserved channel views")
-    with operation.runtime.capture(plan=operation.plan):
+    if _runtime_in_capture_context(operation.runtime):
         operation.runtime.stage_candidates(local_indices, local_scores, plan=operation.plan)
+    else:
+        with operation.runtime.capture(plan=operation.plan):
+            operation.runtime.stage_candidates(local_indices, local_scores, plan=operation.plan)
 
 
 @_stage.register_fake
@@ -349,8 +352,11 @@ def _stage_counted(local_indices: torch.Tensor, local_scores: torch.Tensor, loca
             or scores.data_ptr() != operation.scores.data_ptr()
             or counts.data_ptr() != operation.counts.data_ptr()):
         raise ValueError("counted candidate-stage outputs must alias the reserved channel views")
-    with operation.runtime.capture(plan=operation.plan):
+    if _runtime_in_capture_context(operation.runtime):
         operation.runtime.stage_candidates(local_indices, local_scores, local_counts, plan=operation.plan)
+    else:
+        with operation.runtime.capture(plan=operation.plan):
+            operation.runtime.stage_candidates(local_indices, local_scores, local_counts, plan=operation.plan)
 
 
 @_stage_counted.register_fake

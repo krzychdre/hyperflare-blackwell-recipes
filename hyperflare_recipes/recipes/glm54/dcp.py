@@ -1285,6 +1285,11 @@ __all__ = [
 
 # Re-export TP=6 Period-3 DCP=3 helpers (kept in dcp_tp6.py alongside upstream TP=4 DCP=4).
 from .dcp_tp6 import (  # noqa: E402,F401
+    DCPDedupBundle,
+    DCP_DEDUP_MAX_ROWS,
+    DCP_FUSED_TOPK_MAX_ROWS,
+    DCP_KV_GATHER_MAX_ROWS,
+    DCP_KV_GATHER_MAX_UNIQUE,
     DCP_SLICE_ROWS,
     _INDEX_DATA_GROUP_BYTES,
     _INDEX_DATA_PAGE_BYTES,
@@ -1298,12 +1303,15 @@ from .dcp_tp6 import (  # noqa: E402,F401
     align_dcp_context,
     Glm54DCPContext,
     PreparedGlm54DCPIndexReconstruct,
+    PreparedGlm54DCPKVGather,
     PreparedGlm54DCPKVReconstruct,
     PreparedGlm54DCPTopK,
     ProcessGroupCloser,
     filter_global_to_local_physical,
     subgroup_head_widths,
     uninterleave_glm54_planar_index_reference,
+    warmup_copy_dedup_kv_to_recon,
+    warmup_dcp_compact_keys,
     warmup_filter_global_to_local_physical,
     warmup_uninterleave_glm54_planar_index,
 )

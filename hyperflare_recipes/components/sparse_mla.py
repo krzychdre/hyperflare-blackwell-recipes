@@ -279,8 +279,8 @@ class PreparedSparseMLA:
             )
         if self.output is None:
             shape, stride, dtype = self.output_layout
-            output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device).zero_()
-            lse = torch.empty_strided(*self.lse_layout, dtype=torch.float32, device=query.device).zero_() if self.return_lse else None
+            output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
+            lse = torch.empty_strided(*self.lse_layout, dtype=torch.float32, device=query.device) if self.return_lse else None
             scratch, = (torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout)
             resolved_cache = self.inputs["kv_cache"] if cache is None else cache
             if self.has_extra_cache:

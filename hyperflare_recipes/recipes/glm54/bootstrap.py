@@ -75,6 +75,10 @@ from hyperflare_recipes.components.collectives import (
 
 from .contract import PAGE_RECORDS, prepare as prepare_contract
 from .dcp_tp6 import (
+    DCP_DEDUP_MAX_ROWS,
+    DCP_FUSED_TOPK_MAX_ROWS,
+    DCP_KV_GATHER_MAX_ROWS,
+    DCP_KV_GATHER_MAX_UNIQUE,
     DCP_SLICE_ROWS,
     DCP_TOPK_MAX_ROWS,
     DCPShards,
@@ -933,6 +937,7 @@ def prepare_rank(
                         coordinator.register_group(tuple(sub_ranks), pg)
                 assert dcp_group is not None
                 dcp_ipc = None if core_storage is None else core_storage.peer_storage.for_group(dcp_group)
+                from b12x.comm.pcie.pcie_dcp_kv_gather import PCIeDCPKVGather
                 from b12x.comm.pcie.pcie_dcp_kv_reconstruct import PCIeDCPKVReconstruct
                 from .contract import INDEX_RECORD_BYTES, LATENT_RECORD_BYTES
 
@@ -944,6 +949,16 @@ def prepare_rank(
                     stream_affine=False,
                 )
                 dcp_cleanup.append(dcp_kv_reconstruct)
+                dcp_kv_gather = PCIeDCPKVGather.from_exchange_group(
+                    exchange_group=dcp_group,
+                    device=device,
+                    max_rows=DCP_KV_GATHER_MAX_ROWS,
+                    topk=INDEX_TOPK,
+                    record_bytes=LATENT_RECORD_BYTES,
+                    stream_affine=False,
+                    ipc=dcp_ipc,
+                )
+                dcp_cleanup.append(dcp_kv_gather)
                 # One shared latent KV reconstruction buffer (656 MiB @ 1M) reused across all layers & prefill graphs.
                 dcp_recon_buffer = torch.empty(
                     (blocks * dcp_degree, PAGE_RECORDS, LATENT_RECORD_BYTES),
@@ -1009,6 +1024,7 @@ def prepare_rank(
                     coordinator=coordinator,
                     subgroup_closer=subgroup_closer,
                     kv_reconstruct=dcp_kv_reconstruct,
+                    kv_gather=dcp_kv_gather,
                     recon_buffer=dcp_recon_buffer,
                     index_recon_buffer=dcp_index_recon_buffer,
                 )
@@ -1090,6 +1106,16 @@ def prepare_rank(
             forward_namespace["swa_stage_batched_v1"] = True
             forward_namespace["round5_32h_fused_indexer"] = True
             forward_namespace["vision_scratch_pool_alias"] = True
+            forward_namespace["round7_sparse_mla_unzeroed"] = True
+            forward_namespace["round7_oneshot_round_before_weight"] = True
+            tuning_payload["round7_oneshot_round_before_weight"] = True
+            if dcp_degree > 1:
+                tuning_payload["round7_dcp_dedup_max_rows"] = DCP_DEDUP_MAX_ROWS
+                tuning_payload["round7_dcp_dedup_max_unique"] = DCP_KV_GATHER_MAX_UNIQUE
+                tuning_payload["round7_dcp_fused_topk_max_rows"] = DCP_FUSED_TOPK_MAX_ROWS
+                forward_namespace["round7_dcp_dedup_max_rows"] = DCP_DEDUP_MAX_ROWS
+                forward_namespace["round7_dcp_dedup_max_unique"] = DCP_KV_GATHER_MAX_UNIQUE
+                forward_namespace["round7_dcp_fused_topk_max_rows"] = DCP_FUSED_TOPK_MAX_ROWS
             if config.mtp:
                 forward_namespace["speculative_widths"] = list(config.speculative_widths)
             for _flag in (

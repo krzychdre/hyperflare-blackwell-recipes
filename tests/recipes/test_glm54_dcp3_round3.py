@@ -23,7 +23,7 @@ from hyperflare_recipes.recipes.glm54.sharding import TP6_FUSED_REDUCE_MAX_ROWS
 
 
 def test_tp6_round3_constants_and_decode_bounds():
-    assert TP6_FUSED_REDUCE_MAX_ROWS == 1
+    assert TP6_FUSED_REDUCE_MAX_ROWS == 0
     assert DCP_SLICE_ROWS == 64
     assert DCP_TOPK_MAX_ROWS == 64
 

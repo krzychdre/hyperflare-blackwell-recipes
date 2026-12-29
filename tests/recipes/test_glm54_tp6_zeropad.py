@@ -350,9 +350,9 @@ def test_tp6_plan_fits_six_96gib_gpus():
 @pytest.mark.parametrize(
     ("world_size", "rows", "expected_fused"),
     [
-        (6, TP6_FUSED_REDUCE_MAX_ROWS, True),
-        (6, TP6_FUSED_REDUCE_MAX_ROWS + 64, False),
-        (4, TP6_FUSED_REDUCE_MAX_ROWS + 64, True),
+        (6, 1, False),
+        (6, 64, False),
+        (4, 64, True),
     ],
 )
 @pytest.mark.parametrize("sparse", [True, False])
@@ -426,9 +426,9 @@ def test_tp6_decoder_fused_reduce_cutoff(monkeypatch, world_size, rows, expected
 @pytest.mark.parametrize(
     ("world_size", "rows", "expected_fused"),
     [
-        (6, TP6_FUSED_REDUCE_MAX_ROWS, True),
-        (6, TP6_FUSED_REDUCE_MAX_ROWS + 64, False),
-        (4, TP6_FUSED_REDUCE_MAX_ROWS + 64, True),
+        (6, 1, False),
+        (6, 64, False),
+        (4, 64, True),
     ],
 )
 def test_tp6_mtp_fused_reduce_cutoff(monkeypatch, world_size, rows, expected_fused):

@@ -250,3 +250,35 @@ def test_round7_kv_gather_cpu_end_to_end():
     for i in range(3):
         assert torch.all(flat[i] == (i + 7) % 251)
     assert torch.all(flat[3] == 0)
+
+
+def test_round7_norms_cpu_and_tp6_fused_reduce_threshold():
+    from hyperflare_recipes.recipes.glm54.norms import (
+        glm54_add_rms_norm,
+        glm54_fused_qkv_rms_norm,
+        glm54_rms_norm,
+    )
+    from hyperflare_recipes.recipes.glm54.sharding import TP6_FUSED_REDUCE_MAX_ROWS
+
+    assert TP6_FUSED_REDUCE_MAX_ROWS == 0
+
+    def _ref_rbw(x, w, eps):
+        xf = x.float()
+        rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+        return ((xf * rms).to(x.dtype).float() * w.float()).to(x.dtype)
+
+    x = torch.randn(4, 6144, dtype=torch.bfloat16)
+    d = torch.randn(4, 6144, dtype=torch.bfloat16)
+    w = torch.randn(6144, dtype=torch.bfloat16)
+    assert torch.equal(glm54_rms_norm(x, w, 1e-5), _ref_rbw(x, w, 1e-5))
+    r_out, n_out = glm54_add_rms_norm(x, d, w, 1e-5)
+    r_ref = (x.float() + d.float()).to(torch.bfloat16)
+    assert torch.equal(r_out, r_ref)
+    assert torch.equal(n_out, _ref_rbw(r_ref, w, 1e-5))
+
+    proj = torch.randn(4, 2624, dtype=torch.bfloat16)
+    wq = torch.randn(2048, dtype=torch.bfloat16)
+    wkv = torch.randn(512, dtype=torch.bfloat16)
+    oq, okv = glm54_fused_qkv_rms_norm(proj, wq, wkv, 1e-5, 1e-5)
+    assert torch.equal(oq, _ref_rbw(proj[:, :2048], wq, 1e-5))
+    assert torch.equal(okv, _ref_rbw(proj[:, 2048:2560], wkv, 1e-5))

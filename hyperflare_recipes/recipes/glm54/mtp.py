@@ -23,6 +23,7 @@ from .indexer import IndexMetadata
 from .mla import HIDDEN_SIZE, NUM_HEADS, MLAScratch, PreparedGlm54MLA, _output_width, _projection_activation_mode
 from .model import Glm54Attention, Glm54Config, Glm54MoE, Glm54TextConfig
 from .moe import SUPPORTED_WORLD_SIZES, MoeScratch, PreparedGlm54Moe
+from .norms import glm54_add_rms_norm, glm54_rms_norm
 from .sharding import TP6_FUSED_REDUCE_MAX_ROWS, max_local_attention_heads
 from .state import MLAState
 
@@ -695,8 +696,7 @@ class PreparedGlm54MTP:
                 mask_position_zero=self.mask_position_zero,
             )
             residual = self.projection(joined)
-            normalized = torch.empty_like(residual)
-            rms_norm(residual, self.input_layernorm_weight, normalized, self.eps, round_before_weight=True)
+            normalized = glm54_rms_norm(residual, self.input_layernorm_weight, self.eps)
             return residual, normalized
 
         assert self.embedded is not None and self.joined is not None
@@ -765,14 +765,11 @@ class PreparedGlm54MTP:
                 normalized = self.attention_reduce(attn_out, residual)
             else:
                 attended = self.attention_reduce(attn_out)
-                residual = residual + attended
-                normalized = torch.empty_like(residual)
-                rms_norm(
+                residual, normalized = glm54_add_rms_norm(
                     residual,
+                    attended,
                     self.post_attention_layernorm_weight,
-                    normalized,
                     self.eps,
-                    round_before_weight=True,
                 )
 
             if self.fused_mlp_reduce:
@@ -781,14 +778,10 @@ class PreparedGlm54MTP:
             elif getattr(self.mlp_reduce, "fused_addend", False):
                 routed, shared = self.moe(normalized, num_valid_tokens=metadata.num_tokens, combine_output=False)
                 mlp = self.mlp_reduce(routed, addend=shared)
-                residual = residual + mlp
-                hidden = torch.empty_like(residual)
-                rms_norm(residual, self.shared_head_norm_weight, hidden, self.eps, round_before_weight=True)
+                residual, hidden = glm54_add_rms_norm(residual, mlp, self.shared_head_norm_weight, self.eps)
             else:
                 mlp = self.mlp_reduce(self.moe(normalized, num_valid_tokens=metadata.num_tokens))
-                residual = residual + mlp
-                hidden = torch.empty_like(residual)
-                rms_norm(residual, self.shared_head_norm_weight, hidden, self.eps, round_before_weight=True)
+                residual, hidden = glm54_add_rms_norm(residual, mlp, self.shared_head_norm_weight, self.eps)
 
             logits = self.head(hidden)
         else:

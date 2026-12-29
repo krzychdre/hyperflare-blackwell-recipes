@@ -7,10 +7,10 @@
 from __future__ import annotations
 
 SUPPORTED_WORLD_SIZES: tuple[int, ...] = (1, 2, 4, 6, 8)
-# On TP6 PCIe (with GPU 3 temporarily Gen5 x4), PCIeTwoShotBF16 beats fused one-shot
-# Add/RMSNorm at every T >= 2 (e.g. T=4: 17.6 vs 27.1 us, T=8: 24.6 vs 48.5 us,
-# T=16: 37.8 vs 92.7 us, T=64: 122.9 vs 367.7 us). Only T=1 stays faster fused (11.3 vs 13.3 us).
-TP6_FUSED_REDUCE_MAX_ROWS: int = 1
+# On TP6 PCIe (with GPU 3 temporarily Gen5 x4) + flashinfer b81d2bd2d at HIDDEN=6144,
+# PCIeTwoShotBF16 beats fused one-shot Add/RMSNorm at EVERY T >= 1 (including T=1: 1.55 vs 2.04 ms
+# across 106L, T=2: 1.81 vs 3.27 ms, T=4: 2.39 vs 5.46 ms) and eliminates oneshot BF16 norm drift.
+TP6_FUSED_REDUCE_MAX_ROWS: int = 0
 
 # Period-3 exact zero-padding partitions for TP6 (6 = 2 * 3, 75 MoE = 25 * 3, 78 Attn = 26 * 3).
 _TP6_MOE_CYCLE_64: tuple[int, ...] = (384, 320, 320, 384, 320, 320)    # sum = 2048, % 64 == 0

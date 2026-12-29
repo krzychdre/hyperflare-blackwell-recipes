@@ -39,6 +39,7 @@ from .indexer import IndexMetadata, _validate_active_width, compute_active_width
 from .mla import HIDDEN_SIZE, NUM_HEADS, QK_ROPE_HEAD_DIM, MLAScratch, _projection_activation_mode
 from .model import Glm54Config, Glm54TextConfig
 from .moe import MoeScratch
+from .norms import glm54_add_rms_norm, glm54_rms_norm
 from .sharding import max_local_attention_heads
 from .state import DecoderMetadata, DecoderState, resolve_page_geometry
 from .weights import ModelWeights, MoEWeights
@@ -1819,9 +1820,10 @@ class PreparedGlm54Stack:
                 self.memory_capacity,
                 self.loop_swa_window,
             )
+            pending_c1_delta: torch.Tensor | None = None
             for offset, cycle1_layer in enumerate(self.cycle1_layers):
                 prev_topk, prev_len = first_cycle_topk[offset]
-                hidden, _, _ = cycle1_layer(
+                hidden, _, _, pending_c1_delta = cycle1_layer(
                     hidden,
                     indexed,
                     prev_topk_indices=prev_topk,
@@ -1832,7 +1834,11 @@ class PreparedGlm54Stack:
                     extra_slots=chunk_swa_slots,
                     num_valid_tokens=num_valid_tokens,
                     token_scale=token_scale,
+                    pending_delta=pending_c1_delta,
+                    defer_mlp_add=True,
                 )
+            if pending_c1_delta is not None:
+                hidden = hidden + pending_c1_delta
             flat_slab = chunk_swa_slab.view(self.loop_count, -1, LATENT_RECORD_BYTES)
             recorded_slab.copy_(flat_slab[:, chunk_base : chunk_base + self.tokens, :])
             return hidden, recorded_slab
@@ -1935,6 +1941,7 @@ class PreparedGlm54Stack:
         DCPDedupBundle | None,
     ]:
         pending_mlp_b = None
+        pending_mlp_a_add: tuple[torch.Tensor, torch.Tensor] | None = None
 
         for step_idx, phys_idx in enumerate(layer_indices):
             layer = self.cycle1_layers[phys_idx - self.loop_start] if use_cycle1 else self.layers[phys_idx]
@@ -1970,8 +1977,14 @@ class PreparedGlm54Stack:
                     self.loop_swa_window,
                 )
 
-            norm_in_a = torch.empty_like(hidden_a)
-            rms_norm(hidden_a, layer.input_layernorm_weight, norm_in_a, layer.eps, round_before_weight=True)
+            if pending_mlp_a_add is not None:
+                prev_res_a, prev_mlp_out_a = pending_mlp_a_add
+                hidden_a, norm_in_a = glm54_add_rms_norm(
+                    prev_res_a, prev_mlp_out_a, layer.input_layernorm_weight, layer.eps
+                )
+                pending_mlp_a_add = None
+            else:
+                norm_in_a = glm54_rms_norm(hidden_a, layer.input_layernorm_weight, layer.eps)
             attn_res_a = layer.attention(
                 norm_in_a,
                 idx_a,
@@ -1995,16 +2008,21 @@ class PreparedGlm54Stack:
                 attn_part_a, out_topk_a, out_len_a = attn_res_a
                 out_dedup_a = None
 
+            pend_mlp_b_res: tuple[torch.Tensor, torch.Tensor] | None = None
             if pending_mlp_b is not None:
                 prev_cr_b, prev_pend_b, prev_res_b = pending_mlp_b
                 mlp_out_b = prev_cr_b.finish(prev_pend_b, attn_part_a)
-                hidden_b = prev_res_b + mlp_out_b
+                pend_mlp_b_res = (prev_res_b, mlp_out_b)
                 pending_mlp_b = None
 
             pend_attn_a = cr_attn_a.start(attn_part_a, own_source=True)
 
-            norm_in_b = torch.empty_like(hidden_b)
-            rms_norm(hidden_b, layer.input_layernorm_weight, norm_in_b, layer.eps, round_before_weight=True)
+            if pend_mlp_b_res is not None:
+                hidden_b, norm_in_b = glm54_add_rms_norm(
+                    pend_mlp_b_res[0], pend_mlp_b_res[1], layer.input_layernorm_weight, layer.eps
+                )
+            else:
+                norm_in_b = glm54_rms_norm(hidden_b, layer.input_layernorm_weight, layer.eps)
             attn_res_b = layer.attention(
                 norm_in_b,
                 idx_b,
@@ -2039,14 +2057,11 @@ class PreparedGlm54Stack:
                 )
 
             attn_out_a = cr_attn_a.finish(pend_attn_a, attn_part_b)
-            res_a = hidden_a + attn_out_a
-            norm_mlp_a = torch.empty_like(res_a)
-            rms_norm(
-                res_a,
+            res_a, norm_mlp_a = glm54_add_rms_norm(
+                hidden_a,
+                attn_out_a,
                 layer.post_attention_layernorm_weight,
-                norm_mlp_a,
                 layer.post_eps,
-                round_before_weight=True,
             )
 
             pend_attn_b = cr_attn_b.start(attn_part_b, own_source=True, dependencies=(attn_out_a,))
@@ -2057,14 +2072,11 @@ class PreparedGlm54Stack:
             )
 
             attn_out_b = cr_attn_b.finish(pend_attn_b, mlp_part_a)
-            res_b = hidden_b + attn_out_b
-            norm_mlp_b = torch.empty_like(res_b)
-            rms_norm(
-                res_b,
+            res_b, norm_mlp_b = glm54_add_rms_norm(
+                hidden_b,
+                attn_out_b,
                 layer.post_attention_layernorm_weight,
-                norm_mlp_b,
                 layer.post_eps,
-                round_before_weight=True,
             )
 
             pend_mlp_a = cr_mlp_a.start(mlp_part_a, own_source=True, dependencies=(attn_out_b,))
@@ -2075,7 +2087,7 @@ class PreparedGlm54Stack:
             )
 
             mlp_out_a = cr_mlp_a.finish(pend_mlp_a, mlp_part_b)
-            hidden_a = res_a + mlp_out_a
+            pending_mlp_a_add = (res_a, mlp_out_a)
 
             pend_mlp_b = cr_mlp_b.start(mlp_part_b, own_source=True, dependencies=(mlp_out_a,))
             pending_mlp_b = (cr_mlp_b, pend_mlp_b, res_b)
@@ -2089,6 +2101,8 @@ class PreparedGlm54Stack:
                 if record_cycle0_dedup is not None:
                     record_cycle0_dedup.append((out_dedup_a, out_dedup_b))
 
+        if pending_mlp_a_add is not None:
+            hidden_a = pending_mlp_a_add[0] + pending_mlp_a_add[1]
         if pending_mlp_b is not None:
             prev_cr_b, prev_pend_b, prev_res_b = pending_mlp_b
             mlp_out_b = prev_cr_b.finish(prev_pend_b, hidden_a)
@@ -2264,8 +2278,7 @@ class PreparedGlm54Stack:
                 return None, None, None, swa_records
             full_hidden: torch.Tensor | None = None
             if self.full_feedback or self.scoring is not None:
-                normalized = torch.empty_like(hidden)
-                rms_norm(hidden, self.norm_weight, normalized, self.norm_eps, round_before_weight=True)
+                normalized = glm54_rms_norm(hidden, self.norm_weight, self.norm_eps)
                 if self.scoring is not None:
                     self.scoring(normalized)
                 if self.full_feedback:
@@ -2273,8 +2286,7 @@ class PreparedGlm54Stack:
                 sampled_hidden = normalized[metadata.sample_indices]
             else:
                 selected = hidden[metadata.sample_indices]
-                sampled_hidden = torch.empty_like(selected)
-                rms_norm(selected, self.norm_weight, sampled_hidden, self.norm_eps, round_before_weight=True)
+                sampled_hidden = glm54_rms_norm(selected, self.norm_weight, self.norm_eps)
             if not self.sample:
                 return sampled_hidden, None, full_hidden, swa_records
             assert self.lm_head is not None
@@ -2381,24 +2393,49 @@ class PreparedGlm54Stack:
         selected_lengths: torch.Tensor | None = None
         dedup_bundle: DCPDedupBundle | None = None
         use_dedup = bool(getattr(self, "_dcp_dedup_prefill", False) and getattr(self, "_functional", False))
+        use_defer = bool(not dcp_prefill and getattr(self, "_functional", False))
+        pending_delta: torch.Tensor | None = None
         for index in range(0, self.loop_start):
             lin_lat, lin_idx = _reconstruct_for_layer(index, hidden)
-            layer_res = self.layers[index](
-                hidden,
-                indexed,
-                prev_topk_indices=topk_indices,
-                prev_selected_lengths=selected_lengths,
-                num_valid_tokens=num_valid_tokens,
-                token_scale=token_scale,
-                linear_latent_cache=lin_lat,
-                linear_index_cache=lin_idx,
-                prev_dedup=dedup_bundle,
-                return_dedup=use_dedup,
-            )
-            if use_dedup:
-                hidden, topk_indices, selected_lengths, dedup_bundle = layer_res
+            if use_defer:
+                layer_res = self.layers[index](
+                    hidden,
+                    indexed,
+                    prev_topk_indices=topk_indices,
+                    prev_selected_lengths=selected_lengths,
+                    num_valid_tokens=num_valid_tokens,
+                    token_scale=token_scale,
+                    linear_latent_cache=lin_lat,
+                    linear_index_cache=lin_idx,
+                    prev_dedup=dedup_bundle,
+                    return_dedup=use_dedup,
+                    pending_delta=pending_delta,
+                    defer_mlp_add=True,
+                )
+                if use_dedup:
+                    hidden, topk_indices, selected_lengths, dedup_bundle, pending_delta = layer_res
+                else:
+                    hidden, topk_indices, selected_lengths, pending_delta = layer_res
             else:
-                hidden, topk_indices, selected_lengths = layer_res
+                layer_res = self.layers[index](
+                    hidden,
+                    indexed,
+                    prev_topk_indices=topk_indices,
+                    prev_selected_lengths=selected_lengths,
+                    num_valid_tokens=num_valid_tokens,
+                    token_scale=token_scale,
+                    linear_latent_cache=lin_lat,
+                    linear_index_cache=lin_idx,
+                    prev_dedup=dedup_bundle,
+                    return_dedup=use_dedup,
+                )
+                if use_dedup:
+                    hidden, topk_indices, selected_lengths, dedup_bundle = layer_res
+                else:
+                    hidden, topk_indices, selected_lengths = layer_res
+        if pending_delta is not None:
+            hidden = hidden + pending_delta
+            pending_delta = None
 
         # 2. Loop cycle 0 over physical layers loop_start .. loop_end - 1.
         # Clone cycle entry state so fused in-place residual reductions inside the loop
@@ -2409,25 +2446,48 @@ class PreparedGlm54Stack:
         first_cycle_dedup: list[DCPDedupBundle | None] = []
         for index in range(self.loop_start, self.loop_end):
             lin_lat, lin_idx = _reconstruct_for_layer(index, hidden)
-            layer_res = self.layers[index](
-                hidden,
-                indexed,
-                prev_topk_indices=topk_indices,
-                prev_selected_lengths=selected_lengths,
-                num_valid_tokens=num_valid_tokens,
-                token_scale=token_scale,
-                linear_latent_cache=lin_lat,
-                linear_index_cache=lin_idx,
-                prev_dedup=dedup_bundle,
-                return_dedup=use_dedup,
-            )
-            if use_dedup:
-                hidden, topk_indices, selected_lengths, dedup_bundle = layer_res
+            if use_defer:
+                layer_res = self.layers[index](
+                    hidden,
+                    indexed,
+                    prev_topk_indices=topk_indices,
+                    prev_selected_lengths=selected_lengths,
+                    num_valid_tokens=num_valid_tokens,
+                    token_scale=token_scale,
+                    linear_latent_cache=lin_lat,
+                    linear_index_cache=lin_idx,
+                    prev_dedup=dedup_bundle,
+                    return_dedup=use_dedup,
+                    pending_delta=pending_delta,
+                    defer_mlp_add=True,
+                )
+                if use_dedup:
+                    hidden, topk_indices, selected_lengths, dedup_bundle, pending_delta = layer_res
+                else:
+                    hidden, topk_indices, selected_lengths, pending_delta = layer_res
             else:
-                hidden, topk_indices, selected_lengths = layer_res
+                layer_res = self.layers[index](
+                    hidden,
+                    indexed,
+                    prev_topk_indices=topk_indices,
+                    prev_selected_lengths=selected_lengths,
+                    num_valid_tokens=num_valid_tokens,
+                    token_scale=token_scale,
+                    linear_latent_cache=lin_lat,
+                    linear_index_cache=lin_idx,
+                    prev_dedup=dedup_bundle,
+                    return_dedup=use_dedup,
+                )
+                if use_dedup:
+                    hidden, topk_indices, selected_lengths, dedup_bundle = layer_res
+                else:
+                    hidden, topk_indices, selected_lengths = layer_res
             assert topk_indices is not None and selected_lengths is not None
             first_cycle_topk.append((topk_indices, selected_lengths))
             first_cycle_dedup.append(dedup_bundle)
+        if pending_delta is not None:
+            hidden = hidden + pending_delta
+            pending_delta = None
         hidden = self.loop_gates[0].apply_residual(cycle0_in, hidden, beta0)
 
         # 3. Loop cycle 1 over shared-weight dual-bank loop views.
@@ -2475,18 +2535,37 @@ class PreparedGlm54Stack:
                         linear_latent_slab,
                         dependencies=(hidden,),
                     )
-                hidden, _, _ = cycle1_layer(
-                    hidden,
-                    indexed,
-                    prev_topk_indices=prev_topk,
-                    prev_selected_lengths=prev_len,
-                    swa_selected_indices=swa_indices,
-                    swa_selected_lengths=swa_lengths,
-                    num_valid_tokens=num_valid_tokens,
-                    token_scale=token_scale,
-                    linear_latent_cache=lin_lat,
-                    prev_dedup=first_cycle_dedup[offset] if use_dedup else None,
-                )
+                if use_defer:
+                    hidden, _, _, pending_delta = cycle1_layer(
+                        hidden,
+                        indexed,
+                        prev_topk_indices=prev_topk,
+                        prev_selected_lengths=prev_len,
+                        swa_selected_indices=swa_indices,
+                        swa_selected_lengths=swa_lengths,
+                        num_valid_tokens=num_valid_tokens,
+                        token_scale=token_scale,
+                        linear_latent_cache=lin_lat,
+                        prev_dedup=first_cycle_dedup[offset] if use_dedup else None,
+                        pending_delta=pending_delta,
+                        defer_mlp_add=True,
+                    )
+                else:
+                    hidden, _, _ = cycle1_layer(
+                        hidden,
+                        indexed,
+                        prev_topk_indices=prev_topk,
+                        prev_selected_lengths=prev_len,
+                        swa_selected_indices=swa_indices,
+                        swa_selected_lengths=swa_lengths,
+                        num_valid_tokens=num_valid_tokens,
+                        token_scale=token_scale,
+                        linear_latent_cache=lin_lat,
+                        prev_dedup=first_cycle_dedup[offset] if use_dedup else None,
+                    )
+            if pending_delta is not None:
+                hidden = hidden + pending_delta
+                pending_delta = None
         hidden = self.loop_gates[1].apply_residual(cycle1_in, hidden, beta1)
 
         # 4. Coda layers loop_end .. num_hidden_layers - 1 resume cycle 0's IndexShare chain.
@@ -2494,22 +2573,42 @@ class PreparedGlm54Stack:
         dedup_bundle = first_cycle_dedup[-1]
         for index in range(self.loop_end, len(self.layers)):
             lin_lat, lin_idx = _reconstruct_for_layer(index, hidden)
-            layer_res = self.layers[index](
-                hidden,
-                indexed,
-                prev_topk_indices=topk_indices,
-                prev_selected_lengths=selected_lengths,
-                num_valid_tokens=num_valid_tokens,
-                token_scale=token_scale,
-                linear_latent_cache=lin_lat,
-                linear_index_cache=lin_idx,
-                prev_dedup=dedup_bundle,
-                return_dedup=use_dedup,
-            )
-            if use_dedup:
-                hidden, topk_indices, selected_lengths, dedup_bundle = layer_res
+            if use_defer:
+                layer_res = self.layers[index](
+                    hidden,
+                    indexed,
+                    prev_topk_indices=topk_indices,
+                    prev_selected_lengths=selected_lengths,
+                    num_valid_tokens=num_valid_tokens,
+                    token_scale=token_scale,
+                    linear_latent_cache=lin_lat,
+                    linear_index_cache=lin_idx,
+                    prev_dedup=dedup_bundle,
+                    return_dedup=use_dedup,
+                    pending_delta=pending_delta,
+                    defer_mlp_add=True,
+                )
+                if use_dedup:
+                    hidden, topk_indices, selected_lengths, dedup_bundle, pending_delta = layer_res
+                else:
+                    hidden, topk_indices, selected_lengths, pending_delta = layer_res
             else:
-                hidden, topk_indices, selected_lengths = layer_res
+                layer_res = self.layers[index](
+                    hidden,
+                    indexed,
+                    prev_topk_indices=topk_indices,
+                    prev_selected_lengths=selected_lengths,
+                    num_valid_tokens=num_valid_tokens,
+                    token_scale=token_scale,
+                    linear_latent_cache=lin_lat,
+                    linear_index_cache=lin_idx,
+                    prev_dedup=dedup_bundle,
+                    return_dedup=use_dedup,
+                )
+                if use_dedup:
+                    hidden, topk_indices, selected_lengths, dedup_bundle = layer_res
+                else:
+                    hidden, topk_indices, selected_lengths = layer_res
 
         if not self.need_final_norm:
             return None, None, None, swa_records
@@ -2517,17 +2616,20 @@ class PreparedGlm54Stack:
         # 5. Final RMSNorm and optional prompt scoring / vocabulary projection.
         full_hidden: torch.Tensor | None = None
         if self.full_feedback or self.scoring is not None:
-            normalized = torch.empty_like(hidden)
-            rms_norm(hidden, self.norm_weight, normalized, self.norm_eps, round_before_weight=True)
+            if pending_delta is not None:
+                _, normalized = glm54_add_rms_norm(hidden, pending_delta, self.norm_weight, self.norm_eps)
+            else:
+                normalized = glm54_rms_norm(hidden, self.norm_weight, self.norm_eps)
             if self.scoring is not None:
                 self.scoring(normalized)
             if self.full_feedback:
                 full_hidden = normalized
             sampled_hidden = normalized[metadata.sample_indices]
         else:
+            if pending_delta is not None:
+                hidden = hidden + pending_delta
             selected = hidden[metadata.sample_indices]
-            sampled_hidden = torch.empty_like(selected)
-            rms_norm(selected, self.norm_weight, sampled_hidden, self.norm_eps, round_before_weight=True)
+            sampled_hidden = glm54_rms_norm(selected, self.norm_weight, self.norm_eps)
 
         if not self.sample:
             return sampled_hidden, None, full_hidden, swa_records

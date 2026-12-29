@@ -1108,6 +1108,7 @@ def prepare_rank(
             forward_namespace["vision_scratch_pool_alias"] = True
             forward_namespace["round7_sparse_mla_unzeroed"] = True
             forward_namespace["round7_oneshot_round_before_weight"] = True
+            forward_namespace["round7_pdl_norms_v1"] = True
             tuning_payload["round7_oneshot_round_before_weight"] = True
             if dcp_degree > 1:
                 tuning_payload["round7_dcp_dedup_max_rows"] = DCP_DEDUP_MAX_ROWS

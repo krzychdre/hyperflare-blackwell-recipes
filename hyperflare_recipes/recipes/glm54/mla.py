@@ -26,7 +26,7 @@ from hyperflare_recipes.components.sparse_mla import PreparedGlmNsaLatentCacheWr
 from hyperflare_recipes.components.swa_slot_builder import PreparedSwaSlotBuilder
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
-from ignition.preparation.tuning import declare
+from ignition.preparation.tuning import declare, register_finalizer
 
 from .contract import LATENT_RECORD_BYTES, LOOP_SWA_WINDOW, PAGE_RECORDS
 from .dcp_tp6 import (
@@ -48,6 +48,7 @@ from .indexer import (
     PreparedGlm54Indexer,
 )
 from .model import DEFAULT_MROPE_SECTION, DEFAULT_TEXT_ROPE_THETA
+from .norms import glm54_fused_qkv_rms_norm, glm54_rms_norm, warmup_glm54_norms
 from .state import MLAState
 
 HIDDEN_SIZE = 6144
@@ -750,6 +751,13 @@ class PreparedGlm54MLA:
                 dcp=dcp,
             )
 
+        if device.type == "cuda" and session is not None:
+            register_finalizer(
+                session,
+                lambda d=device, qe=self.q_a_eps, ke=self.kv_a_eps: warmup_glm54_norms(
+                    d, hidden_size=HIDDEN_SIZE, q_eps=qe, kv_eps=ke
+                ),
+            )
         if dcp is not None and hasattr(dcp, 'shards') and self._dcp_recon_prefill:
             resolved_layer = getattr(module, "layer_idx", None) if layer_index is None else layer_index
             if resolved_layer is None:
@@ -1243,13 +1251,10 @@ class PreparedGlm54MLA:
 
         if self._functional:
             projected = self.projections["qkv_a_proj"](source)
-            latent = torch.empty((rows, KV_LORA_RANK), dtype=torch.bfloat16, device=source.device)
-            rms_norm(
+            latent = glm54_rms_norm(
                 projected[:, Q_LORA_RANK : Q_LORA_RANK + KV_LORA_RANK],
                 self.kv_a_layernorm_weight,
-                latent,
                 self.kv_a_eps,
-                round_before_weight=True,
             )
             k_pe = torch.zeros((rows, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=source.device)
             run_mrope(
@@ -1417,21 +1422,12 @@ class PreparedGlm54MLA:
 
         if self._functional:
             projected = self.projections["qkv_a_proj"](source)
-            query_residual = torch.empty((rows, Q_LORA_RANK), dtype=torch.bfloat16, device=device)
-            rms_norm(
-                projected[:, :Q_LORA_RANK],
+            query_residual, latent = glm54_fused_qkv_rms_norm(
+                projected,
                 self.q_a_layernorm_weight,
-                query_residual,
-                self.q_a_eps,
-                round_before_weight=True,
-            )
-            latent = torch.empty((rows, KV_LORA_RANK), dtype=torch.bfloat16, device=device)
-            rms_norm(
-                projected[:, Q_LORA_RANK : Q_LORA_RANK + KV_LORA_RANK],
                 self.kv_a_layernorm_weight,
-                latent,
+                self.q_a_eps,
                 self.kv_a_eps,
-                round_before_weight=True,
             )
             query = self.projections["q_b_proj"](query_residual).view(rows, self.heads, QK_HEAD_DIM)
             # Contiguous [heads, rows, 192] avoids cuBLAS 13.2 strided-BMM segment-end overread on SM120.

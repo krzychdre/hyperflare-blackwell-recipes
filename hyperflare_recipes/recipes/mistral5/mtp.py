@@ -53,6 +53,7 @@ from hyperflare_recipes.components.linear import (
     QuantizedProjection,
     UnquantizedProjection,
     prepare_projection,
+    slice_linear_weight_rows,
 )
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -1026,6 +1027,29 @@ def _accepts_out_keyword(fn: Callable[..., object] | None) -> bool:
     return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
 
 
+def _slice_kv_proj_weight(qkv_proj, q_size: int, kv_size: int):
+    """Return a zero-copy ``[K; V]`` row slice of ``qkv_proj``, or ``None`` if unsupported."""
+    if q_size < 0 or kv_size <= 0:
+        return None
+    return slice_linear_weight_rows(qkv_proj, q_size, q_size + 2 * kv_size)
+
+
+def _contiguous_kv_view(buf: torch.Tensor, rows: int, width: int) -> torch.Tensor:
+    """Return an offset-zero contiguous ``[rows, width]`` view aliasing ``buf``."""
+    if buf.ndim != 2 or int(buf.shape[0]) != rows or not buf.is_contiguous():
+        raise ValueError(
+            f"MTP cache-write qkv buffer must be contiguous [{rows}, >= {width}], "
+            f"got shape={tuple(buf.shape)} contiguous={buf.is_contiguous()}"
+        )
+    if int(buf.shape[1]) < width:
+        raise ValueError(
+            f"MTP cache-write qkv buffer width {int(buf.shape[1])} is smaller than required width {width}"
+        )
+    if int(buf.shape[1]) == width:
+        return buf
+    return buf.view(-1)[: rows * width].view(rows, width)
+
+
 @dataclass(frozen=True)
 class _MTPCacheWriteBuffers:
     """Contiguous scratch tensors backing one or more serialized MTP cache-write lanes."""
@@ -1087,6 +1111,7 @@ class _MTPCacheWriteLane:
         name: str,
         slot_mapping: torch.Tensor | None = None,
         buffers: _MTPCacheWriteBuffers | None = None,
+        kv_only: bool = True,
     ) -> None:
         self.rows = rows
         self.config = config
@@ -1106,7 +1131,13 @@ class _MTPCacheWriteLane:
         local_q_heads = weights.attention.local_q_heads
         q_size = weights.attention.q_size
         kv_size = weights.attention.kv_size
-        qkv_width = q_size + 2 * kv_size
+        kv_width = 2 * kv_size
+        qkv_width = q_size + kv_width
+        sliced_kv = _slice_kv_proj_weight(weights.attention.qkv_proj, q_size, kv_size) if kv_only else None
+        self._kv_only_proj = sliced_kv is not None
+        proj_weight = sliced_kv if self._kv_only_proj else weights.attention.qkv_proj
+        proj_width = kv_width if self._kv_only_proj else qkv_width
+        write_kv_q_offset = 0 if self._kv_only_proj else q_size
         col_start, col_end = shard.partition(2 * dim, alignment=32)
         local_fused_dim = col_end - col_start
         idx_heads = dsa_cfg.n_heads
@@ -1137,7 +1168,7 @@ class _MTPCacheWriteLane:
                 local_residual=local_residual,
                 residual=residual,
                 normed=torch.zeros((rows, dim), dtype=torch.bfloat16, device=device),
-                qkv=torch.zeros((rows, qkv_width), dtype=torch.bfloat16, device=device),
+                qkv=torch.zeros((rows, proj_width), dtype=torch.bfloat16, device=device),
                 kw_idx=None if self.is_local else torch.zeros((rows, idx_dim + idx_heads), dtype=torch.bfloat16, device=device),
                 slot_mapping=(
                     None
@@ -1151,6 +1182,7 @@ class _MTPCacheWriteLane:
                 local_state_rows=torch.zeros((rows,), dtype=torch.int64, device=device) if self.is_local else None,
                 local_positions=torch.full((rows,), -1, dtype=torch.int64, device=device) if self.is_local else None,
             )
+            qkv_buf = buffers.qkv
         else:
             if int(buffers.token_ids.shape[0]) != rows:
                 raise ValueError(
@@ -1158,6 +1190,15 @@ class _MTPCacheWriteLane:
                 )
             if self._use_disjoint_reduce and buffers.local_residual.data_ptr() == buffers.residual.data_ptr():
                 raise ValueError("disjoint TP all-reduce requires distinct local_residual and residual storage")
+            if self._kv_only_proj:
+                qkv_buf = _contiguous_kv_view(buffers.qkv, rows, proj_width)
+            else:
+                if tuple(buffers.qkv.shape) != (rows, proj_width) or not buffers.qkv.is_contiguous():
+                    raise ValueError(
+                        f"MTP cache-write qkv buffer must be contiguous {(rows, proj_width)}, "
+                        f"got {tuple(buffers.qkv.shape)}"
+                    )
+                qkv_buf = buffers.qkv
 
         self._cache_write_buffers = buffers
         self.token_ids = buffers.token_ids
@@ -1167,7 +1208,7 @@ class _MTPCacheWriteLane:
         self.local_residual = buffers.local_residual
         self.residual = buffers.residual
         self.normed = buffers.normed
-        self.qkv = buffers.qkv
+        self.qkv = qkv_buf
         self.kw_idx = buffers.kw_idx
         self.slot_mapping = buffers.slot_mapping
         self.local_state_rows = buffers.local_state_rows
@@ -1194,10 +1235,10 @@ class _MTPCacheWriteLane:
         )
         self.qkv_proj = prepare_projection(
             self.normed,
-            weights.attention.qkv_proj,
+            proj_weight,
             self.qkv,
             session=session,
-            name=f"{name}.qkv",
+            name=f"{name}.kv" if self._kv_only_proj else f"{name}.qkv",
             workspace=workspace,
             activation_mode=activation_mode,
         )
@@ -1215,6 +1256,7 @@ class _MTPCacheWriteLane:
 
         dim_block = triton.next_power_of_2(dim)
         head_block = triton.next_power_of_2(head_dim)
+        self._head_block = head_block
         dummy_norm = weights.norm_e if weights.norm_e is not None else weights.norm
         dummy_norm_h = weights.norm_h if weights.norm_h is not None else weights.norm
         self._dummy_norm_e = dummy_norm
@@ -1256,28 +1298,10 @@ class _MTPCacheWriteLane:
         if self.is_local:
             assert isinstance(pool, LocalMTPPool)
             assert self.local_state_rows is not None and self.local_positions is not None
-            self._write_local_ring_opts = dict(
-                Q_SIZE=q_size,
-                HEAD_DIM=head_dim,
-                WINDOW_SIZE=pool.window_size,
-                BLOCK_D=head_block,
-                num_warps=4,
+            self._write_local_ring_opts, self._write_local_ring_prog = self._prepare_kv_write(
+                self.qkv, write_kv_q_offset
             )
-            self._write_local_ring_prog = prepare_triton(
-                _write_local_ring_kv_kernel,
-                (
-                    self.qkv,
-                    self.local_state_rows,
-                    self.local_positions,
-                    pool.local_k,
-                    pool.local_v,
-                    self.qkv.stride(0),
-                    pool.local_k.stride(0),
-                    pool.local_k.stride(1),
-                ),
-                (rows, 1, 1),
-                **self._write_local_ring_opts,
-            ).compiled
+            self._write_kv_opts = None
             self._write_kv_prog = None
             self._dsa_k_prog = None
         else:
@@ -1286,26 +1310,7 @@ class _MTPCacheWriteLane:
             assert weights.attention.indexer is not None
             assert self._index_k_fp8 is not None and self._index_k_f32 is not None
             total_slots = int(pool.num_pages * MTP_PAGE_SIZE)
-            self._write_kv_opts = dict(
-                Q_SIZE=q_size,
-                HEAD_DIM=head_dim,
-                PAGE_SIZE=MTP_PAGE_SIZE,
-                BLOCK_D=head_block,
-                num_warps=4,
-            )
-            self._write_kv_prog = prepare_triton(
-                _write_bf16_kv_kernel,
-                (
-                    self.qkv,
-                    self.slot_mapping,
-                    pool.key_cache,
-                    pool.value_cache,
-                    self.qkv.stride(0),
-                    total_slots,
-                ),
-                (rows, 1, 1),
-                **self._write_kv_opts,
-            ).compiled
+            self._write_kv_opts, self._write_kv_prog = self._prepare_kv_write(self.qkv, write_kv_q_offset)
 
             self._dsa_k_opts = dict(
                 INDEX_DIM=idx_dim,
@@ -1330,6 +1335,7 @@ class _MTPCacheWriteLane:
                 (rows, 1, 1),
                 **self._dsa_k_opts,
             ).compiled
+            self._write_local_ring_opts = None
             self._write_local_ring_prog = None
 
     def cache_write_buffers(self) -> _MTPCacheWriteBuffers:
@@ -1410,8 +1416,69 @@ class _MTPCacheWriteLane:
         self.mtp_linear(self.fused_in)
         self._reduce(self.local_residual, self.residual)
 
-    def run_cache_write(self) -> None:
-        """Populate MTP KV (and DSA index K for paged mode) for the bound lane inputs (no GlobalKVTap)."""
+    def _prepare_kv_write(
+        self,
+        qkv_buf: torch.Tensor,
+        q_size_offset: int,
+    ) -> tuple[dict[str, object], object]:
+        if self.is_local:
+            assert isinstance(self.pool, LocalMTPPool)
+            assert self.local_state_rows is not None and self.local_positions is not None
+            opts = dict(
+                Q_SIZE=q_size_offset,
+                HEAD_DIM=self.head_dim,
+                WINDOW_SIZE=self.pool.window_size,
+                BLOCK_D=self._head_block,
+                num_warps=4,
+            )
+            prog = prepare_triton(
+                _write_local_ring_kv_kernel,
+                (
+                    qkv_buf,
+                    self.local_state_rows,
+                    self.local_positions,
+                    self.pool.local_k,
+                    self.pool.local_v,
+                    qkv_buf.stride(0),
+                    self.pool.local_k.stride(0),
+                    self.pool.local_k.stride(1),
+                ),
+                (self.rows, 1, 1),
+                **opts,
+            ).compiled
+            return opts, prog
+
+        assert isinstance(self.pool, MTPPool)
+        assert self.slot_mapping is not None
+        opts = dict(
+            Q_SIZE=q_size_offset,
+            HEAD_DIM=self.head_dim,
+            PAGE_SIZE=MTP_PAGE_SIZE,
+            BLOCK_D=self._head_block,
+            num_warps=4,
+        )
+        prog = prepare_triton(
+            _write_bf16_kv_kernel,
+            (
+                qkv_buf,
+                self.slot_mapping,
+                self.pool.key_cache,
+                self.pool.value_cache,
+                qkv_buf.stride(0),
+                int(self.pool.num_pages * MTP_PAGE_SIZE),
+            ),
+            (self.rows, 1, 1),
+            **opts,
+        ).compiled
+        return opts, prog
+
+    def _run_cache_write_with(
+        self,
+        proj: Callable[[torch.Tensor], object],
+        qkv_buf: torch.Tensor,
+        write_kv_prog: object,
+        write_kv_opts: dict[str, object],
+    ) -> None:
         self._run_prologue_to_residual()
 
         # Pre-attention RMSNorm.
@@ -1429,26 +1496,26 @@ class _MTPCacheWriteLane:
             **self._rms_dim_opts,
         )
 
-        # QKV projection and KV cache write.
-        self.qkv_proj(self.normed)
+        # QKV (or sliced [K; V]) projection and KV cache write.
+        proj(self.normed)
         if self.is_local:
             assert isinstance(self.pool, LocalMTPPool)
             assert self.local_state_rows is not None and self.local_positions is not None
             launch_triton(
                 _write_local_ring_kv_kernel,
-                self._write_local_ring_prog,
+                write_kv_prog,
                 (
-                    self.qkv,
+                    qkv_buf,
                     self.local_state_rows,
                     self.local_positions,
                     self.pool.local_k,
                     self.pool.local_v,
-                    self.qkv.stride(0),
+                    qkv_buf.stride(0),
                     self.pool.local_k.stride(0),
                     self.pool.local_k.stride(1),
                 ),
                 (self.rows, 1, 1),
-                **self._write_local_ring_opts,
+                **write_kv_opts,
             )
             return
 
@@ -1458,17 +1525,17 @@ class _MTPCacheWriteLane:
         total_slots = int(self.pool.num_pages * MTP_PAGE_SIZE)
         launch_triton(
             _write_bf16_kv_kernel,
-            self._write_kv_prog,
+            write_kv_prog,
             (
-                self.qkv,
+                qkv_buf,
                 self.slot_mapping,
                 self.pool.key_cache,
                 self.pool.value_cache,
-                self.qkv.stride(0),
+                qkv_buf.stride(0),
                 total_slots,
             ),
             (self.rows, 1, 1),
-            **self._write_kv_opts,
+            **write_kv_opts,
         )
 
         # Indexer K + weights projection and planar FP8 index K write.
@@ -1490,6 +1557,17 @@ class _MTPCacheWriteLane:
             (self.rows, 1, 1),
             **self._dsa_k_opts,
         )
+
+    def run_cache_write(self) -> None:
+        """Populate MTP KV (and DSA index K for paged mode) for the bound lane inputs (no GlobalKVTap)."""
+        if self.is_local:
+            assert self._write_local_ring_prog is not None and self._write_local_ring_opts is not None
+            self._run_cache_write_with(
+                self.qkv_proj, self.qkv, self._write_local_ring_prog, self._write_local_ring_opts
+            )
+        else:
+            assert self._write_kv_prog is not None and self._write_kv_opts is not None
+            self._run_cache_write_with(self.qkv_proj, self.qkv, self._write_kv_prog, self._write_kv_opts)
 
 
 def _lm_head_out_features(lm_head: object) -> int:
@@ -1544,6 +1622,7 @@ class _MTPLane(_MTPCacheWriteLane):
         activation_mode: str,
         name: str,
         context: ContextParallel | None = None,
+        fuse_moe_all_reduce: bool = False,
     ) -> None:
         self.mode = mode
         self.max_pages = max_pages
@@ -1570,7 +1649,37 @@ class _MTPLane(_MTPCacheWriteLane):
             activation_mode=activation_mode,
             name=name,
             slot_mapping=None if self.metadata is None else self.metadata.slot_mapping,
+            kv_only=False,
         )
+
+        # Prefill _MTPLane also serves cache-only absorb calls when no smaller absorb lane matches.
+        # Alias the leading [rows, 2 * kv_size] elements of self.qkv so cache-only writes skip Q
+        # without allocating additional weight or scratch storage; decode lanes only call run_full().
+        sliced_kv = (
+            _slice_kv_proj_weight(weights.attention.qkv_proj, weights.attention.q_size, weights.attention.kv_size)
+            if mode == "prefill"
+            else None
+        )
+        if sliced_kv is not None:
+            kv_width = 2 * weights.attention.kv_size
+            self._kv_only_buf: torch.Tensor | None = _contiguous_kv_view(self.qkv, rows, kv_width)
+            self._kv_only_cache_proj: object | None = prepare_projection(
+                self.normed,
+                sliced_kv,
+                self._kv_only_buf,
+                session=session,
+                name=f"{name}.kv",
+                workspace=workspace,
+                activation_mode=activation_mode,
+            )
+            self._write_kv_only_opts, self._write_kv_only_prog = self._prepare_kv_write(
+                self._kv_only_buf, 0
+            )
+        else:
+            self._kv_only_buf = None
+            self._kv_only_cache_proj = None
+            self._write_kv_only_opts = None
+            self._write_kv_only_prog = None
 
         dim = config.dim
         head_dim = config.head_dim
@@ -1752,35 +1861,66 @@ class _MTPLane(_MTPCacheWriteLane):
             device=device,
         )
         self.latent_in = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
-        self.routed_latent = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
-        self.local_routed_latent = (
-            torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
-            if self._use_disjoint_reduce
-            else self.routed_latent
+        use_fused_moe_ar = bool(
+            fuse_moe_all_reduce
+            and shard.world_size > 1
+            and (rows * latent_dim * 2) % 16 == 0
+            and (rows * dim * 2) % 16 == 0
         )
+        shared_w2_mx = (
+            workspace is not None
+            and weight_supports_fused_mxfp8(weights.ffn.shared_experts.w2, device, shared_inter)
+            and uses_quantized_dense_activation(
+                rows,
+                activation_mode=activation_mode,
+                session=session,
+                device=device,
+            )
+        )
+        if use_fused_moe_ar:
+            self.fused_moe_ar_in: torch.Tensor | None = torch.zeros(
+                (rows * (latent_dim + dim),), dtype=torch.bfloat16, device=device
+            )
+            self.fused_moe_ar_out: torch.Tensor | None = (
+                torch.zeros((rows * (latent_dim + dim),), dtype=torch.bfloat16, device=device)
+                if self._use_disjoint_reduce
+                else self.fused_moe_ar_in
+            )
+            self.local_routed_latent = self.fused_moe_ar_in[: rows * latent_dim].view(rows, latent_dim)
+            shared_output_view = self.fused_moe_ar_in[rows * latent_dim :].view(rows, dim)
+            self.routed_latent = self.fused_moe_ar_out[: rows * latent_dim].view(rows, latent_dim)
+            self.reduced_shared_out = self.fused_moe_ar_out[rows * latent_dim :].view(rows, dim)
+            self.shared_scratch = UngatedMLPScratch.allocate(
+                rows,
+                dim,
+                shared_inter,
+                device,
+                allocate_w2_mx=shared_w2_mx,
+                output=shared_output_view,
+            )
+        else:
+            self.fused_moe_ar_in = None
+            self.fused_moe_ar_out = None
+            self.routed_latent = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
+            self.local_routed_latent = (
+                torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
+                if self._use_disjoint_reduce
+                else self.routed_latent
+            )
+            self.shared_scratch = UngatedMLPScratch.allocate(
+                rows,
+                dim,
+                shared_inter,
+                device,
+                allocate_w2_mx=shared_w2_mx,
+            )
+            self.reduced_shared_out = (
+                torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
+                if self._use_disjoint_reduce
+                else self.shared_scratch.output
+            )
         self.routed_normed = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
         self.routed_out = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
-        self.shared_scratch = UngatedMLPScratch.allocate(
-            rows,
-            dim,
-            shared_inter,
-            device,
-            allocate_w2_mx=(
-                workspace is not None
-                and weight_supports_fused_mxfp8(weights.ffn.shared_experts.w2, device, shared_inter)
-                and uses_quantized_dense_activation(
-                    rows,
-                    activation_mode=activation_mode,
-                    session=session,
-                    device=device,
-                )
-            ),
-        )
-        self.reduced_shared_out = (
-            torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
-            if self._use_disjoint_reduce
-            else self.shared_scratch.output
-        )
         self.output_hidden = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
 
         self.wo_proj = prepare_projection(
@@ -2354,6 +2494,8 @@ class _MTPLane(_MTPCacheWriteLane):
             *((self.tiered_local_weights,) if self.tiered_local_weights is not None else ()),
             *((self.tiered_prefill_acc,) if self.tiered_prefill_acc is not None else ()),
             self.latent_in,
+            *((self.fused_moe_ar_in,) if self.fused_moe_ar_in is not None else ()),
+            *((self.fused_moe_ar_out,) if self.fused_moe_ar_out is not None else ()),
             self.local_routed_latent,
             self.routed_latent,
             self.routed_normed,
@@ -2407,6 +2549,21 @@ class _MTPLane(_MTPCacheWriteLane):
             **self._router_opts,
         )
 
+    def run_cache_write(self) -> None:
+        """Populate MTP caches, using the zero-copy ``[K; V]`` projection when prepared."""
+        if self._kv_only_cache_proj is not None:
+            assert self._kv_only_buf is not None
+            assert self._write_kv_only_prog is not None
+            assert self._write_kv_only_opts is not None
+            self._run_cache_write_with(
+                self._kv_only_cache_proj,
+                self._kv_only_buf,
+                self._write_kv_only_prog,
+                self._write_kv_only_opts,
+            )
+            return
+        super().run_cache_write()
+
     def run_full(self, *, compute_logits: bool = True, local_step_idx: int = 0) -> None:
         """Run the complete 1-layer MTP forward pass into fixed lane output buffers."""
         if self.is_local and (
@@ -2421,9 +2578,9 @@ class _MTPLane(_MTPCacheWriteLane):
 
         early_tiered_demand: tuple[torch.Tensor, torch.Tensor] | None = None
         if not self.is_local and self.global_kv_tap is None:
-            # Standard paged MTP path: reuse run_cache_write() for prologue, attention_norm,
-            # QKV/KV write, and DSA index-K write.
-            self.run_cache_write()
+            # Standard paged MTP path: reuse base full-QKV run_cache_write() for prologue,
+            # attention_norm, QKV/KV write, and DSA index-K write.
+            super().run_cache_write()
             if self.mtp_cfg.shortcut_moe:
                 assert self.weights.ffn.shortcut_norm is not None
                 launch_triton(
@@ -2739,7 +2896,8 @@ class _MTPLane(_MTPCacheWriteLane):
         if early_tiered_demand is not None:
             # Overlap shared_mlp and down_proj with any remaining cold MTP expert H2D DMA.
             self.shared_mlp(self.normed)
-            self._reduce(self.shared_scratch.output, self.reduced_shared_out)
+            if self.fused_moe_ar_in is None:
+                self._reduce(self.shared_scratch.output, self.reduced_shared_out)
             self.down_proj(self.shortcut_in)
             local_ids, local_weights = early_tiered_demand
             self.routed_experts.finish_staged(self.latent_in, local_ids, local_weights)
@@ -2755,7 +2913,17 @@ class _MTPLane(_MTPCacheWriteLane):
                 )
             else:
                 self.routed_experts(self.latent_in, self.topk_ids, self.topk_weights)
-        self._reduce(self.local_routed_latent, self.routed_latent)
+            if self.fused_moe_ar_in is not None:
+                self.shared_mlp(self.normed)
+        if self.fused_moe_ar_in is not None:
+            assert self.fused_moe_ar_out is not None
+            fused_cols = int(self.local_routed_latent.shape[1]) + self.dim
+            self._reduce(
+                self.fused_moe_ar_in.view(self.rows, fused_cols),
+                self.fused_moe_ar_out.view(self.rows, fused_cols),
+            )
+        else:
+            self._reduce(self.local_routed_latent, self.routed_latent)
         launch_triton(
             _rms_norm_kernel,
             self._rms_latent_prog,
@@ -2771,7 +2939,7 @@ class _MTPLane(_MTPCacheWriteLane):
         )
         self.up_proj(self.routed_normed)
 
-        if early_tiered_demand is None:
+        if early_tiered_demand is None and self.fused_moe_ar_in is None:
             self.shared_mlp(self.normed)
             self._reduce(self.shared_scratch.output, self.reduced_shared_out)
 
@@ -2847,6 +3015,7 @@ class PreparedMistral5MTP:
         prefill_compute_logits: bool = True,
         name: str = "mistral5.mtp",
         context: ContextParallel | None = None,
+        fuse_moe_all_reduce: bool = False,
     ) -> None:
         if config.mtp is None:
             raise ValueError("Mistral5Config does not declare an MTP drafter")
@@ -2981,6 +3150,7 @@ class PreparedMistral5MTP:
                 activation_mode=activation_mode,
                 name=lane_name,
                 context=context,
+                fuse_moe_all_reduce=fuse_moe_all_reduce,
             )
         self._decode = self._decode_lanes[decode_caps[-1]]
 
@@ -3022,6 +3192,7 @@ class PreparedMistral5MTP:
                 activation_mode=activation_mode,
                 name=f"{name}.prefill",
                 context=context,
+                fuse_moe_all_reduce=fuse_moe_all_reduce,
             )
 
         shared_absorb_buffers = self._prefill.cache_write_buffers()

@@ -33,6 +33,8 @@ from dataclasses import dataclass, fields, replace
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
@@ -61,6 +63,7 @@ from b12x.preparation import (
     get_active_sm_count,
     AutotuneEffort,
     CompileJob,
+    DetectedDevice,
     DeviceIdentity,
     FrozenMapping,
     Knob,
@@ -85,6 +88,9 @@ _MAX_DECODE_TOKENS_SM121 = 64
 _MAX_DECODE_TOKENS_TUNABLE = 64
 _MIN_TUNABLE_HIDDEN_SIZE = 1024
 _MAX_TUNABLE_HIDDEN_SIZE = 4096
+# Geometries measured on GB10 SM121 where gate_warps=4 matches/beats gate_warps=8
+# and dsmem16 split_k=default_sk beats split_k=1 across M in 1..64.
+_SM121_DEFAULT_PRUNED_GEOMETRIES = frozenset(((2048, 256), (2560, 320)))
 
 
 def decode_combine_mix_pdl_max_tokens(device: torch.device) -> int:
@@ -100,14 +106,24 @@ def decode_combine_mix_pdl_max_tokens(device: torch.device) -> int:
     return _MAX_DECODE_TOKENS
 
 
-def _default_down_split_k(active_sms: int) -> int:
-    """Largest default cluster ``split_k`` in ``(4, 2, 1)`` fitting ``active_sms``."""
+def _default_down_split_k(active_sms: int | None) -> int:
+    """Largest default cluster ``split_k`` in ``(4, 2, 1)`` fitting ``active_sms`` (4 when unknown)."""
+    if active_sms is None:
+        return 4
     sms = int(active_sms)
     if sms >= 4:
         return 4
     if sms >= 2:
         return 2
     return 1
+
+
+def _unwrap_device_identity(
+    device: DeviceIdentity | DetectedDevice | None,
+) -> DeviceIdentity | None:
+    if isinstance(device, DetectedDevice):
+        return device.identity
+    return device
 
 
 def _default_m1_warps(k: int) -> int:
@@ -1200,7 +1216,10 @@ def _max_rows_for_tokens(tokens: int) -> int:
     return 1 if tokens == 1 else ((tokens + 7) // 8) * 8
 
 
-def _validate_decode_pdl_query(query: object, device: DeviceIdentity | None) -> None:
+def _validate_decode_pdl_query(
+    query: object,
+    device: DeviceIdentity | DetectedDevice | None,
+) -> None:
     if not isinstance(query, DecodeCombineMixPdlQuery):
         raise TypeError("flare.hyperconnection_decode_pdl queries must be DecodeCombineMixPdlQuery")
     if type(query.tokens) is not int or not 1 <= query.tokens <= _MAX_DECODE_TOKENS_TUNABLE:
@@ -1226,13 +1245,14 @@ def _validate_decode_pdl_query(query: object, device: DeviceIdentity | None) -> 
         raise ValueError(
             f"decode PDL autotune_effort must be one of 'off', 'default', 'audit', got {query.autotune_effort!r}"
         )
-    if device is not None:
-        if device.compute_capability[0] < 12:
+    identity = _unwrap_device_identity(device)
+    if identity is not None:
+        if identity.compute_capability[0] < 12:
             raise ValueError(
-                f"flare.hyperconnection_decode_pdl requires SM120+, got {device.compute_capability}"
+                f"flare.hyperconnection_decode_pdl requires SM120+, got {identity.compute_capability}"
             )
-        if device.sm_count < 1:
-            raise ValueError(f"decode PDL requires active sm_count >= 1, got {device.sm_count}")
+        if identity.sm_count < 1:
+            raise ValueError(f"decode PDL requires active sm_count >= 1, got {identity.sm_count}")
 
 
 def _cn_warps_values(hidden_size: int) -> tuple[int, ...]:
@@ -1250,11 +1270,12 @@ def _m1_down_warps_values(k: int) -> tuple[int, ...]:
 
 def _default_decode_pdl_config(
     query: DecodeCombineMixPdlQuery,
-    device: DeviceIdentity | None,
+    device: DeviceIdentity | DetectedDevice | None,
 ) -> DecodeCombineMixPdlConfig:
     k = 4 * query.hidden_size
     max_rows = _max_rows_for_tokens(query.tokens)
-    active_sms = 48 if device is None else int(device.sm_count)
+    identity = _unwrap_device_identity(device)
+    active_sms = None if identity is None else int(identity.sm_count)
     if query.tokens == 1:
         return DecodeCombineMixPdlConfig(
             cn_warps=8,
@@ -1274,15 +1295,21 @@ def _default_decode_pdl_config(
 
 def _decode_pdl_parameter_space(
     query: DecodeCombineMixPdlQuery,
-    device: DeviceIdentity | None,
+    device: DeviceIdentity | DetectedDevice | None,
 ) -> ParameterSpace:
     k = 4 * query.hidden_size
     max_rows = _max_rows_for_tokens(query.tokens)
     max_m_tiles = (max_rows + 7) // 8
-    active_sms = None if device is None else int(device.sm_count)
-    default_sk = _default_down_split_k(48 if active_sms is None else active_sms)
+    identity = _unwrap_device_identity(device)
+    active_sms = None if identity is None else int(identity.sm_count)
+    default_sk = _default_down_split_k(active_sms)
     default_m1_w = _default_m1_warps(k)
     alt_m1_w = 4 if default_m1_w == 5 else 8
+    is_sm121_measured = (
+        identity is not None
+        and identity.compute_capability == (12, 1)
+        and (query.hidden_size, query.lowrank) in _SM121_DEFAULT_PRUNED_GEOMETRIES
+    )
 
     if query.tokens == 1:
         down_variants: tuple[str, ...] = ("m1",)
@@ -1321,7 +1348,10 @@ def _decode_pdl_parameter_space(
     def _is_default_efficient(assignment) -> bool:
         if int(assignment["cn_warps"]) < 8:
             return False
-        if int(assignment["gate_warps"]) < 4:
+        if is_sm121_measured:
+            if int(assignment["gate_warps"]) != 4:
+                return False
+        elif int(assignment["gate_warps"]) < 4:
             return False
         dv = assignment["down_variant"]
         sk = int(assignment["down_split_k"])
@@ -1329,6 +1359,8 @@ def _decode_pdl_parameter_space(
         if dv == "m1":
             return dw in (default_m1_w, alt_m1_w)
         if dv == "dsmem8":
+            return dw == 8 and sk == default_sk
+        if is_sm121_measured:
             return dw == 8 and sk == default_sk
         return dw == 8 and sk in (default_sk, 1)
 
@@ -1350,7 +1382,7 @@ def _decode_pdl_parameter_space(
 def _validate_decode_pdl_config(
     query: object,
     config: object,
-    device: DeviceIdentity | None,
+    device: DeviceIdentity | DetectedDevice | None,
 ) -> None:
     if not isinstance(config, DecodeCombineMixPdlConfig):
         raise TypeError("flare.hyperconnection_decode_pdl configs must be DecodeCombineMixPdlConfig")
@@ -1394,6 +1426,7 @@ DECODE_COMBINE_MIX_PDL_CONTRACT = TuningContract(
     parameters=_decode_pdl_parameter_space,
     materialize=lambda _query, _device, assignment: DecodeCombineMixPdlConfig.from_config(assignment),
     semantic_version=1,
+    candidate_contract_version=2,
 )
 
 
@@ -1556,7 +1589,7 @@ def compile_decode_combine_norm_pdl(
                 steer_rank=steer_rank, steer_oblique=steer_oblique,
             ),
             p_bf, p_bf, p_bf, p_bf_2, p_bf_2, p_f32, p_f32, p_f32, p_f32_4, p_f32_4, p_bf, p_bf,
-            Float32(1e-6), Int32(1), Int64(4), Int64(1), current_cuda_stream(),
+            Float32(1e-6), Int32(1), Int64(4), Int64(1), current_cuda_stream(dev_idx),
             compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.combine_norm", 5, key_cn),
         )
 
@@ -1584,7 +1617,7 @@ def compile_decode_down_pdl(
         if down_variant == "m1":
             return b12x_compile(
                 DownM1Pdl(k, lowrank, has_next_injection, use_pdl, warps=down_warps),
-                p_bf, p_bf, p_bf, p_bf, Int64(k), current_cuda_stream(),
+                p_bf, p_bf, p_bf, p_bf, Int64(k), current_cuda_stream(dev_idx),
                 compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_m1", 3, key_dn),
             )
         if down_variant == "dsmem16":
@@ -1593,7 +1626,7 @@ def compile_decode_down_pdl(
                     k, lowrank, has_next_injection,
                     max_rows=max_rows, split_k=down_split_k, warps=down_warps, use_pdl=use_pdl,
                 ),
-                p_bf, p_bf, p_bf, p_bf, Int32(max_rows), Int64(k), current_cuda_stream(),
+                p_bf, p_bf, p_bf, p_bf, Int32(max_rows), Int64(k), current_cuda_stream(dev_idx),
                 compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_dsmem_n16", 2, key_dn),
             )
         if down_variant == "dsmem8":
@@ -1602,7 +1635,7 @@ def compile_decode_down_pdl(
                     k, lowrank, has_next_injection,
                     max_rows=max_rows, split_k=down_split_k, warps=down_warps, use_pdl=use_pdl,
                 ),
-                p_bf, p_bf, p_bf, p_bf, Int32(max_rows), Int64(k), current_cuda_stream(),
+                p_bf, p_bf, p_bf, p_bf, Int32(max_rows), Int64(k), current_cuda_stream(dev_idx),
                 compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_dsmem", 3, key_dn),
             )
         raise ValueError(f"unknown decode PDL down_variant {down_variant!r}")
@@ -1625,7 +1658,7 @@ def compile_decode_gate_pdl(
     with torch.cuda.device(dev_idx):
         return b12x_compile(
             GateNoSyncPdl(hidden_size, 4, lowrank, max_rows=max_rows, warps=gate_warps, use_pdl=use_pdl),
-            p_bf, p_bf, p_bf, p_bf, Int32(max_rows), current_cuda_stream(),
+            p_bf, p_bf, p_bf, p_bf, Int32(max_rows), current_cuda_stream(dev_idx),
             compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.gate", 3, key_gt),
         )
 
@@ -1804,45 +1837,47 @@ def _launch_compiled_trio(
     use_m1: bool,
 ) -> None:
     rows = int(residual.shape[0])
+    target = torch.device(residual.device)
     G = cute.AddressSpace.gmem
-    st = current_cuda_stream()
-    p_norm_gain = make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=16)
-    p_f32_dummy = make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=4)
-    run_compiled(
-        k_cn,
-        (
-            make_ptr(BFloat16, residual.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, block_out.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, shared_projected.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, shared_gate.data_ptr(), G, assumed_align=2),
-            make_ptr(BFloat16, injection.data_ptr(), G, assumed_align=2),
-            p_norm_gain,
-            p_norm_gain,
-            p_norm_gain,
-            p_f32_dummy,
-            p_f32_dummy,
-            make_ptr(BFloat16, combined.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, normalized.data_ptr(), G, assumed_align=16),
-            Float32(eps),
-            Int32(rows),
-            Int64(injection.stride(0)),
-            Int64(shared_gate.stride(0)),
-            st,
-        ),
-    )
-    _launch_compiled_down_gate(
-        k_dn,
-        k_gt,
-        rows=rows,
-        normalized=normalized,
-        w_down=w_down,
-        w_up=w_up,
-        bottleneck=bottleneck,
-        next_injection=next_injection,
-        block_input=block_input,
-        use_m1=use_m1,
-        stream=st,
-    )
+    with cuda_device_context(target, tensor=residual):
+        st = current_cuda_stream(target)
+        p_norm_gain = make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=16)
+        p_f32_dummy = make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=4)
+        run_compiled(
+            k_cn,
+            (
+                make_ptr(BFloat16, residual.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, block_out.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, shared_projected.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, shared_gate.data_ptr(), G, assumed_align=2),
+                make_ptr(BFloat16, injection.data_ptr(), G, assumed_align=2),
+                p_norm_gain,
+                p_norm_gain,
+                p_norm_gain,
+                p_f32_dummy,
+                p_f32_dummy,
+                make_ptr(BFloat16, combined.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, normalized.data_ptr(), G, assumed_align=16),
+                Float32(eps),
+                Int32(rows),
+                Int64(injection.stride(0)),
+                Int64(shared_gate.stride(0)),
+                st,
+            ),
+        )
+        _launch_compiled_down_gate(
+            k_dn,
+            k_gt,
+            rows=rows,
+            normalized=normalized,
+            w_down=w_down,
+            w_up=w_up,
+            bottleneck=bottleneck,
+            next_injection=next_injection,
+            block_input=block_input,
+            use_m1=use_m1,
+            stream=st,
+        )
 
 
 def _launch_compiled_down_gate(
@@ -2473,43 +2508,45 @@ def _launch_compiled_steered_trio(
     use_m1: bool,
 ) -> None:
     rows = int(residual.shape[0])
+    target = torch.device(residual.device)
     G = cute.AddressSpace.gmem
-    st = current_cuda_stream()
-    run_compiled(
-        k_cn,
-        (
-            make_ptr(BFloat16, residual.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, block_out.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, block_out.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, injection.data_ptr(), G, assumed_align=2),
-            make_ptr(BFloat16, injection.data_ptr(), G, assumed_align=2),
-            make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=16),
-            make_ptr(Float32, steer_basis.data_ptr(), G, assumed_align=16),
-            make_ptr(Float32, steer_read_basis.data_ptr(), G, assumed_align=16),
-            make_ptr(Float32, steer_strength.data_ptr(), G, assumed_align=4),
-            make_ptr(Float32, steer_token_scale.data_ptr(), G, assumed_align=4),
-            make_ptr(BFloat16, combined.data_ptr(), G, assumed_align=16),
-            make_ptr(BFloat16, normalized.data_ptr(), G, assumed_align=16),
-            Float32(eps),
-            Int32(rows),
-            Int64(injection.stride(0)),
-            Int64(injection.stride(0)),
-            st,
-        ),
-    )
-    _launch_compiled_down_gate(
-        k_dn,
-        k_gt,
-        rows=rows,
-        normalized=normalized,
-        w_down=w_down,
-        w_up=w_up,
-        bottleneck=bottleneck,
-        next_injection=next_injection,
-        block_input=block_input,
-        use_m1=use_m1,
-        stream=st,
-    )
+    with cuda_device_context(target, tensor=residual):
+        st = current_cuda_stream(target)
+        run_compiled(
+            k_cn,
+            (
+                make_ptr(BFloat16, residual.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, block_out.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, block_out.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, injection.data_ptr(), G, assumed_align=2),
+                make_ptr(BFloat16, injection.data_ptr(), G, assumed_align=2),
+                make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=16),
+                make_ptr(Float32, steer_basis.data_ptr(), G, assumed_align=16),
+                make_ptr(Float32, steer_read_basis.data_ptr(), G, assumed_align=16),
+                make_ptr(Float32, steer_strength.data_ptr(), G, assumed_align=4),
+                make_ptr(Float32, steer_token_scale.data_ptr(), G, assumed_align=4),
+                make_ptr(BFloat16, combined.data_ptr(), G, assumed_align=16),
+                make_ptr(BFloat16, normalized.data_ptr(), G, assumed_align=16),
+                Float32(eps),
+                Int32(rows),
+                Int64(injection.stride(0)),
+                Int64(injection.stride(0)),
+                st,
+            ),
+        )
+        _launch_compiled_down_gate(
+            k_dn,
+            k_gt,
+            rows=rows,
+            normalized=normalized,
+            w_down=w_down,
+            w_up=w_up,
+            bottleneck=bottleneck,
+            next_injection=next_injection,
+            block_input=block_input,
+            use_m1=use_m1,
+            stream=st,
+        )
 
 
 @_mhc_decode_combine_mix_steer_pdl.register_fake

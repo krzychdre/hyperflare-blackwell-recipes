@@ -93,6 +93,7 @@ from ignition.components.sampling import (
 from ignition.components.state import gather_rows, save_hidden
 from ignition.components.state_transfer import PreparedStateTransfer, StateCommands
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
+from ignition.preparation import core_snapshot
 from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
 from ignition.preparation.capture import capture_forwards
 from hyperflare_recipes.components.capture_cleanup import reset_failed_preparation_graphs
@@ -140,6 +141,7 @@ from .mixed import (
     PreparedMixedW1Core,
     PreparedMixedW1Round,
 )
+from .moe import can_fuse_moe_all_reduce, can_pack_fused_moe_all_reduce
 from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
 from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_bytes
 from .recipe import (
@@ -163,7 +165,12 @@ from .vision import (
     build_pixtral_rotary_cache,
 )
 from .vision_state import FEATURES, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
-from .weights import Mistral5Weights, inspect_mistral5_checkpoint, validate_checkpoint_inventory
+from .weights import (
+    Mistral5Weights,
+    annotate_mistral5_weights,
+    inspect_mistral5_checkpoint,
+    validate_checkpoint_inventory,
+)
 
 if TYPE_CHECKING:
     from hyperflare_recipes.components.vocabulary_sampling import PreparedVocabularySoftmax
@@ -389,8 +396,18 @@ def _collective_runtimes(
     vocab_gather_rows = _vocabulary_gather_rows(config, slots, world_size=world_size)
     max_tokens = max(config.prefill_chunk_size, sample_rows, config.packed_prefill_max_tokens, config.mixed_max_tokens)
     vision_tokens = _vision_all_reduce_tokens(config, model_cfg)
+    moe_cfg = getattr(model_cfg, "moe", None)
+    fused_moe_rows = max(sample_rows, max(config.batch_capacities, default=1))
+    fused_moe_tokens = (
+        -(-(fused_moe_rows * (int(moe_cfg.expert_latent_dim) + model_cfg.dim)) // model_cfg.dim)
+        if moe_cfg is not None and can_pack_fused_moe_all_reduce(int(moe_cfg.expert_latent_dim), model_cfg.dim)
+        else 0
+    )
     if coordinator is not None and coordinator.spans_hosts:
-        one_shot_tokens = _one_shot_all_reduce_tokens(config, slots, uses_prefill_dma=True)
+        one_shot_tokens = max(
+            _one_shot_all_reduce_tokens(config, slots, uses_prefill_dma=True),
+            fused_moe_tokens,
+        )
         gather_bytes = max(
             vocab_gather_rows * (VOCABULARY // world_size) * 4,
             sample_rows * 256 * 4,
@@ -436,10 +453,13 @@ def _collective_runtimes(
     if cleanup is not None and dma_collective is not None:
         cleanup.collectives.append(dma_collective)
     prefill_collective = dma_collective if uses_prefill_dma else None
-    one_shot_tokens = _one_shot_all_reduce_tokens(
-        config,
-        slots,
-        uses_prefill_dma=prefill_collective is not None,
+    one_shot_tokens = max(
+        _one_shot_all_reduce_tokens(
+            config,
+            slots,
+            uses_prefill_dma=prefill_collective is not None,
+        ),
+        fused_moe_tokens,
     )
     if vision_tokens > 0 and dma_collective is None:
         one_shot_tokens = max(one_shot_tokens, vision_tokens)
@@ -520,6 +540,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.gdp_quantization.gdp_quantization
 
     @property
+    def dense_quantization(self) -> str | None:
+        return self.parameters.dense_quantization.dense_quantization
+
+    @property
     def expert_scale_compression(self) -> str | None:
         return self.parameters.expert_scale_compression.encoding
 
@@ -538,19 +562,6 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def mtp_local_window(self) -> int | None:
         return self.parameters.localspark.mtp_local_window
-
-    @property
-    def speculative_widths(self) -> tuple[int, ...]:
-        base = super().speculative_widths
-        if (
-            self.parameters.speculation is not None
-            and self.parameters.speculation.adaptive
-            and self.parameters.speculation.draft_tokens == 3
-            and self.tiered_moe_offload.enabled
-            and 3 not in base
-        ):
-            return tuple(sorted((*base, 3)))
-        return base
 
     @property
     def lm_head_quantization(self) -> str | None:
@@ -667,6 +678,10 @@ class PreparationConfig(BasePreparationConfig):
         if self.gdp_quantization not in (None, "mxfp8"):
             raise ValueError(
                 f"gdp_quantization must be None or 'mxfp8', got {self.gdp_quantization!r}"
+            )
+        if self.dense_quantization not in (None, "mxfp8"):
+            raise ValueError(
+                f"dense_quantization must be None or 'mxfp8', got {self.dense_quantization!r}"
             )
         if self.lm_head_quantization not in (None, "bf12"):
             raise ValueError(
@@ -1549,11 +1564,13 @@ class _MTPCollectives:
         session,
         name: str,
         include_vocab_gather: bool = True,
+        fused_moe_row_counts: tuple[int, ...] = (),
     ) -> None:
         self._dim = dim
         self._latent_dim = latent_dim
         self._dim_ar: dict[int, PreparedAllReduce] = {}
         self._latent_ar: dict[int, PreparedAllReduce] = {}
+        self._fused_moe_ar: dict[int, PreparedAllReduce] = {}
         self._vocab_ag: dict[int, PreparedAllGather] = {}
         if runtime is not None and getattr(runtime, "world_size", 1) > 1:
             dim_rows = tuple(sorted(set(dim_row_counts)))
@@ -1588,6 +1605,23 @@ class _MTPCollectives:
                     ar_l.functional(session=session)
                     self._latent_ar[rows] = ar_l
 
+            fused_rows = tuple(sorted(set(fused_moe_row_counts)))
+            if fused_rows:
+                fused_width = latent_dim + dim
+                fused_src = torch.zeros((fused_rows[-1], fused_width), dtype=torch.bfloat16, device=device)
+                fused_dst = torch.empty_like(fused_src)
+                for rows in fused_rows:
+                    ar_m = PreparedAllReduce(
+                        fused_src[:rows],
+                        fused_dst[:rows],
+                        runtime=_prefill_collective_runtime(rows, runtime, prefill_runtime),
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.ar_moe_{rows}",
+                    )
+                    ar_m.functional(session=session)
+                    self._fused_moe_ar[rows] = ar_m
+
             if include_vocab_gather:
                 vocab_rows = tuple(sorted(set(vocab_row_counts)))
                 if vocab_rows:
@@ -1607,7 +1641,14 @@ class _MTPCollectives:
 
     def all_reduce(self, tensor: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
         rows, cols = int(tensor.shape[0]), int(tensor.shape[1])
-        table = self._dim_ar if cols == self._dim else self._latent_ar
+        if cols == self._dim:
+            table = self._dim_ar
+        elif cols == self._latent_dim:
+            table = self._latent_ar
+        elif cols == self._latent_dim + self._dim:
+            table = getattr(self, "_fused_moe_ar", {})
+        else:
+            raise KeyError(f"no prepared MTP all-reduce for shape {(rows, cols)}")
         op = table.get(rows)
         if op is None:
             raise KeyError(f"no prepared MTP all-reduce for shape {(rows, cols)}")
@@ -1623,6 +1664,30 @@ class _MTPCollectives:
         if op is None:
             raise KeyError(f"no prepared MTP vocab all-gather for {rows} rows")
         return op(local_logits, out)
+
+
+def _should_fuse_mtp_moe_all_reduce(
+    *,
+    world_size: int,
+    latent_dim: int,
+    hidden: int,
+    decode_caps: tuple[int, ...],
+    runtime,
+    prefill_runtime=None,
+) -> bool:
+    """Return True when MTP routed and shared MoE all-reduces can fuse across all decode capacities."""
+    if not decode_caps:
+        return False
+    return all(
+        can_fuse_moe_all_reduce(
+            world_size=world_size,
+            tokens=rows,
+            latent_dim=latent_dim,
+            hidden=hidden,
+            runtime=_prefill_collective_runtime(rows, runtime, prefill_runtime),
+        )
+        for rows in decode_caps
+    )
 
 
 class _SpeculativeContext:
@@ -1718,10 +1783,19 @@ class _SpeculativeContext:
             else max_prefill_tokens
         )
         logits_dtype = torch.float32 if weights.config.unemb_logits_in_fp32 else torch.bfloat16
+        fuse_mtp_moe_ar = _should_fuse_mtp_moe_all_reduce(
+            world_size=weights.shard.world_size,
+            latent_dim=weights.config.moe.expert_latent_dim,
+            hidden=weights.config.dim,
+            decode_caps=decode_caps,
+            runtime=runtime,
+            prefill_runtime=prefill_runtime,
+        )
         self.mtp_collectives = (
             _MTPCollectives(
                 dim_row_counts=tuple(sorted({*decode_caps, *absorb_caps, eff_max_prefill_tokens})),
-                latent_row_counts=decode_caps,
+                latent_row_counts=() if fuse_mtp_moe_ar else decode_caps,
+                fused_moe_row_counts=decode_caps if fuse_mtp_moe_ar else (),
                 vocab_row_counts=decode_caps,
                 dim=weights.config.dim,
                 latent_dim=weights.config.moe.expert_latent_dim,
@@ -1769,8 +1843,13 @@ class _SpeculativeContext:
             prefill_compute_logits=False,
             name="mistral5.mtp",
             context=None if self.mtp_local_window is not None else context,
+            fuse_moe_all_reduce=fuse_mtp_moe_ar,
         )
-        self.conv_states_by_batch: dict[int, ConvSpeculativeState] = {}
+        self.max_conv_batch = max(
+            max_decode_batch,
+            int(requests.capacity) if max_conv_batch is None else int(max_conv_batch),
+        )
+        self.shared_conv_state: ConvSpeculativeState | None = None
         self._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
         cfg = weights.config
         record_slots = max(1, max_verify_tokens if max_record_slots is None else max_record_slots)
@@ -1783,13 +1862,6 @@ class _SpeculativeContext:
             num_householder=cfg.gdp.num_householder,
             key_head_dim=cfg.gdp.qk_head_dim,
             value_head_dim=cfg.gdp.v_head_dim,
-        )
-        conv_dim = cfg.gdp.conv_dim // weights.shard.world_size
-        conv_batch = max(max_decode_batch, 1 if max_conv_batch is None else max_conv_batch)
-        self.shared_conv_snapshot = torch.zeros(
-            (cfg.num_gdp_blocks, conv_batch, cfg.gdp.conv_kernel_size - 1, conv_dim),
-            dtype=torch.bfloat16,
-            device=device,
         )
         weights_support_mxfp8 = decoder_weights_support_fused_w2_mxfp8(weights, device)
         verify_w2_mx = weights_support_mxfp8 and uses_quantized_dense_activation(
@@ -1852,24 +1924,33 @@ class _SpeculativeContext:
         return self.shared_gdp_records.view(batch, width)
 
     def conv_state_for_batch(self, batch: int, max_width: int) -> ConvSpeculativeState:
-        existing = self.conv_states_by_batch.get(batch)
+        """Return the shared max-batch ``h0``-only conv snapshot state across all speculative rounds."""
+        existing = self.shared_conv_state
         if existing is not None:
+            if batch > existing.max_seqs:
+                raise ValueError(
+                    f"requested batch={batch} exceeds shared ConvSpeculativeState capacity {existing.max_seqs}"
+                )
+            if max_width > existing.max_width:
+                raise ValueError(
+                    f"requested max_width={max_width} exceeds shared ConvSpeculativeState max_width {existing.max_width}"
+                )
             return existing
         cfg = self.weights.config
         conv_dim = cfg.gdp.conv_dim // self.weights.shard.world_size
-        shared_snap = getattr(self, "shared_conv_snapshot", None)
+        capacity = max(int(self.max_conv_batch), batch)
         state = ConvSpeculativeState(
             num_layers=cfg.num_gdp_blocks,
-            max_seqs=batch,
+            max_seqs=capacity,
             conv_dim=conv_dim,
             device=self.pool.backing.device,
             max_width=max(max_width, self.max_width),
             null_state_index=0,
             allocate_verify_inputs=False,
-            snapshot=None if shared_snap is None else shared_snap[:, :batch],
+            tail_only=True,
         )
         state.bind_conv_states(self._gdp_conv_views, index_dtype=torch.int64)
-        self.conv_states_by_batch[batch] = state
+        self.shared_conv_state = state
         return state
 
 
@@ -2156,35 +2237,17 @@ class _PreparedSpeculativeRound:
             self.verify_op.functional(session=ctx.session)
             self.commit_op.functional(session=ctx.session)
 
+        self.snapshot_task: side_streams.Task | None = None
         self.commit_task: side_streams.Task | None = None
         if ctx.stream_overlap and device.type == "cuda":
-            verify_dec = self.verify_decoder
-            verify_meta = self.verify_metadata
-            conv_st = self.conv_state
-
-            def _run_commit_and_rollback(
-                inputs,
-                _outputs,
-                _dec=verify_dec,
-                _meta=verify_meta,
-                _conv=conv_st,
-            ):
-                emitted_in = inputs[0]
-                _dec.commit_gdp_speculation(
-                    source_state_indices=_meta.gdp.initial_state_indices,
-                    accepted_lens=emitted_in,
-                    num_seqs=_meta.gdp.num_seqs,
-                    final_state_indices=_meta.gdp.final_state_indices,
-                )
-                _conv.rollback_speculative_tail(
-                    _meta.gdp.initial_state_indices,
-                    emitted_in,
-                    _meta.gdp.num_seqs,
-                    final_state_indices=_meta.gdp.final_state_indices,
-                )
-
+            self.snapshot_task = side_streams.register(
+                lambda inputs, _outputs, _self=self: _self._run_conv_snapshot(inputs[0], inputs[1]),
+                "mistral5-spec-state",
+                device,
+                low_priority=True,
+            )
             self.commit_task = side_streams.register(
-                _run_commit_and_rollback,
+                lambda inputs, _outputs, _self=self: _self._run_commit_and_rollback(inputs[0]),
                 "mistral5-spec-state",
                 device,
                 low_priority=True,
@@ -2233,10 +2296,41 @@ class _PreparedSpeculativeRound:
                     **self._donor_opts,
                 ).compiled
 
+    def _run_conv_snapshot(self, source_state_indices: torch.Tensor, num_seqs: torch.Tensor) -> None:
+        """Snapshot pre-verify short-conv history for the rows covered by this round."""
+        self.conv_state.snapshot_history(source_state_indices, num_seqs, batch_limit=self.batch)
+
+    def _run_commit_and_rollback(self, emitted: torch.Tensor) -> None:
+        """Commit accepted GDP recurrent states and roll back b12x short-conv speculative tails.
+
+        ``b12x.sequence.short_conv`` writes speculative tails into ``state_slot_ids`` even for
+        fresh rows whose ``initial_state_indices`` is ``0`` (``NULL_SLOT``), so tail rollback
+        reads from ``state_slot_ids`` rather than ``initial_state_indices``.
+        """
+        meta_gdp = self.verify_metadata.gdp
+        self.verify_decoder.commit_gdp_speculation(
+            source_state_indices=meta_gdp.initial_state_indices,
+            accepted_lens=emitted,
+            num_seqs=meta_gdp.num_seqs,
+            final_state_indices=meta_gdp.final_state_indices,
+        )
+        self.conv_state.rollback_speculative_tail(
+            meta_gdp.state_slot_ids,
+            emitted,
+            meta_gdp.num_seqs,
+            final_state_indices=meta_gdp.final_state_indices,
+            batch_limit=self.batch,
+        )
+
     def close(self) -> None:
-        """Deregister post-verify side-stream task."""
-        if self.commit_task is not None:
-            self.commit_task.close()
+        """Deregister speculative side-stream tasks."""
+        snapshot_task = getattr(self, "snapshot_task", None)
+        if snapshot_task is not None:
+            snapshot_task.close()
+            self.snapshot_task = None
+        commit_task = getattr(self, "commit_task", None)
+        if commit_task is not None:
+            commit_task.close()
             self.commit_task = None
 
     def _sampling_scratch(self, device: torch.device) -> dict[str, dict[str, torch.Tensor]]:
@@ -2435,6 +2529,18 @@ class _PreparedSpeculativeRound:
         state_rows = ctx.inputs.request_state_rows[safe, 0]
         gather_rows(ctx.pool.last_hidden, state_rows, previous)
 
+        # Overlap the 32-layer conv h0 snapshot behind MTP drafting; MTP does not
+        # touch backbone GDP conv_state, and disjoint input tensors avoid races with
+        # _populate_verify_metadata.
+        snap_inputs: list[torch.Tensor] | None = None
+        snap_outputs: list[torch.Tensor] | None = None
+        if self.snapshot_task is not None:
+            snap_slots = torch.where(active & (before != 0), state_rows, 0)
+            snap_num_seqs = ctx.inputs.live_rows.clamp(0, b)
+            snap_inputs = [snap_slots, snap_num_seqs]
+            snap_outputs = [self.conv_state.snapshot]
+            self.snapshot_task.launch(previous, snap_inputs, snap_outputs)
+
         base_offset = torch.where(
             ctx.draft_generation[safe] == ctx.requests.generation[safe],
             ctx.draft_offset[safe],
@@ -2566,10 +2672,20 @@ class _PreparedSpeculativeRound:
                 ctx.sequence,
             )
 
-        self.conv_state.snapshot_history(
-            self.verify_metadata.gdp.initial_state_indices,
-            self.verify_metadata.gdp.num_seqs,
-        )
+        if self.snapshot_task is not None:
+            assert snap_inputs is not None and snap_outputs is not None
+            # Anchor verify_metadata.token_ids in join outputs so verify_decoder cannot
+            # run before the conv snapshot finishes reading backbone conv_state.
+            self.snapshot_task.join(
+                self.verify_metadata.gdp.num_tokens,
+                snap_inputs,
+                [*snap_outputs, self.verify_metadata.token_ids],
+            )
+        else:
+            self._run_conv_snapshot(
+                self.verify_metadata.gdp.initial_state_indices,
+                self.verify_metadata.gdp.num_seqs,
+            )
         verify_logits, _ = self.verify_decoder()
         assert verify_logits is not None
         if self.vocabulary_parallel:
@@ -2623,24 +2739,15 @@ class _PreparedSpeculativeRound:
             commit_inputs = [
                 emitted,
                 self.verify_metadata.gdp.initial_state_indices,
+                self.verify_metadata.gdp.state_slot_ids,
                 self.verify_metadata.gdp.final_state_indices,
                 self.verify_metadata.gdp.num_seqs,
+                self.conv_state.snapshot,
             ]
             commit_outputs = [gdp0.recurrent_state]
             self.commit_task.launch(verify_logits, commit_inputs, commit_outputs)
         else:
-            self.verify_decoder.commit_gdp_speculation(
-                source_state_indices=self.verify_metadata.gdp.initial_state_indices,
-                accepted_lens=emitted,
-                num_seqs=self.verify_metadata.gdp.num_seqs,
-                final_state_indices=self.verify_metadata.gdp.final_state_indices,
-            )
-            self.conv_state.rollback_speculative_tail(
-                self.verify_metadata.gdp.initial_state_indices,
-                emitted,
-                self.verify_metadata.gdp.num_seqs,
-                final_state_indices=self.verify_metadata.gdp.final_state_indices,
-            )
+            self._run_commit_and_rollback(emitted)
 
         hidden_bw = self.verify_decoder.scratch.selected_hidden.view(b, w, dim)
         row_arange = torch.arange(b, device=device)
@@ -2811,6 +2918,9 @@ def _preparation_identities(
     if config.gdp_quantization is not None:
         tuning_payload["gdp_quantization"] = config.gdp_quantization
         forward_namespace["gdp_quantization"] = config.gdp_quantization
+    if config.dense_quantization is not None:
+        tuning_payload["dense_quantization"] = config.dense_quantization
+        forward_namespace["dense_quantization"] = config.dense_quantization
     if config.packed_prefill:
         forward_namespace["packed_prefill"] = True
     if steering_sidecar_sha256 is not None:
@@ -2923,6 +3033,13 @@ def _configure_tiered_moe(
     """Configure tiered MoE offload or shared extents with MTP expert overlay isolation."""
     model_cfg: Mistral5Config = manifest.config
     include_mtp_moe = bool(config.mtp and model_cfg.mtp is not None and model_cfg.mtp.is_moe)
+    if (config.tiered_moe_offload.enabled or config.tiered_moe_offload.extents_dir is not None) and bool(
+        model_cfg.pruned_expert_hidden_dims
+    ):
+        raise ValueError(
+            "Tiered MoE offload (--enable-offload / --offload-extents-dir) does not support "
+            "pruned heterogeneous-width Mistral 5 checkpoints"
+        )
     num_moe_layers = sum(1 for block in model_cfg.blocks if block.is_moe) + (1 if include_mtp_moe else 0)
     max_decode_tokens = max(
         max(config.batch_capacities, default=1),
@@ -3029,6 +3146,7 @@ def prepare_rank(
                 prepare_b12x_moe=True,
                 draft_head_quantization=config.draft_head_quantization,
                 gdp_quantization=config.gdp_quantization,
+                dense_quantization=config.dense_quantization,
                 lm_head_quantization=config.lm_head_quantization,
                 expert_scale_compression=config.expert_scale_compression,
                 steering_sidecar=config.steering_sidecar,
@@ -3377,7 +3495,7 @@ def _prepare_rank_body(
             )
             max_verify_tokens = max((b * w for b, w in config.speculative_shapes), default=config.max_active)
             max_conv_batch = max(
-                max((b for b, _ in config.speculative_shapes), default=1),
+                max((b for b, _ in config.speculative_shapes), default=slots),
                 max((b for en, b, w, _ in config.mixed_shapes if en and w > 1), default=1),
             )
             spec_ctx = _SpeculativeContext(
@@ -4226,6 +4344,12 @@ def _prepare_rank_body(
     if vision_weights is not None:
         weight_roots["vision"] = vision_weights
         weight_components["vision"] = "vision"
+    annotate_mistral5_weights(
+        weights,
+        vision=vision_weights,
+        lcm_shards=core_snapshot.current_lcm_shards(),
+        shares_resident_slabs=bool(tiered is not None and tiered.shares_resident_slabs),
+    )
     rebuild_weights = declare_weights(
         weight_roots,
         components=weight_components,
@@ -4240,7 +4364,8 @@ def _prepare_rank_body(
         *(weights.expert_scale_scratch or ()),
     ]
     if spec_ctx is not None:
-        zero_tensors.append(spec_ctx.shared_conv_snapshot)
+        if spec_ctx.shared_conv_state is not None:
+            zero_tensors.append(spec_ctx.shared_conv_state.snapshot)
         zero_tensors.extend(spec_ctx.mtp.disposable_tensors())
 
     decoders = tuple(

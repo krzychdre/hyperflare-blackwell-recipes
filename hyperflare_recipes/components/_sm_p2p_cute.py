@@ -78,6 +78,23 @@ def _ld_nc_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def _ld_nc_i32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.s32 $0, [$1];",
+            "=r,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _st_f32(addr: Int64, value: Float32, *, loc=None, ip=None) -> None:
     llvm.inline_asm(
         None,
@@ -296,11 +313,23 @@ def get_compiled_dcp3_var_q_gather(
 class _Dcp3VarLseReduceScatterLaunch:
     """Peer-specific 3-rank LSE combine: sends each peer ONLY its own heads (+ FP32 LSE)."""
 
-    def __init__(self, rank: int, h0: int, h1: int, h2: int, dim: int, threads: int = 256) -> None:
+    def __init__(
+        self,
+        rank: int,
+        h0: int,
+        h1: int,
+        h2: int,
+        dim: int,
+        threads: int = 256,
+        has_key_counts: bool = False,
+        has_swa_counts: bool = False,
+    ) -> None:
         if not 0 <= rank < 3:
             raise ValueError(f"rank must be in [0, 3), got {rank}")
         if any(h <= 0 for h in (h0, h1, h2)) or dim <= 0 or (dim * 2) % 16 != 0:
             raise ValueError(f"invalid head geometry {(h0, h1, h2)} dim={dim}")
+        if has_swa_counts and not has_key_counts:
+            raise ValueError("has_swa_counts=True requires has_key_counts=True")
         self._rank = int(rank)
         self._widths = (int(h0), int(h1), int(h2))
         self._offsets = (0, int(h0), int(h0) + int(h1))
@@ -310,6 +339,8 @@ class _Dcp3VarLseReduceScatterLaunch:
         if self._head_vec16 <= 0:
             raise ValueError(f"head_vec16 must be positive for dim={dim}")
         self._threads = int(threads)
+        self._has_key_counts = bool(has_key_counts)
+        self._has_swa_counts = bool(has_swa_counts)
 
     @cute.jit
     def __call__(
@@ -317,6 +348,8 @@ class _Dcp3VarLseReduceScatterLaunch:
         partial: cute.Pointer,
         lse: cute.Pointer,
         dst: cute.Pointer,
+        sel_len: cute.Pointer,
+        swa_len: cute.Pointer,
         staging0: cute.Pointer,
         staging1: cute.Pointer,
         staging2: cute.Pointer,
@@ -329,7 +362,19 @@ class _Dcp3VarLseReduceScatterLaunch:
         stream: cuda.CUstream,
     ) -> None:
         self.kernel(
-            partial, lse, dst, staging0, staging1, staging2, signal0, signal1, signal2, rows, shard_capacity
+            partial,
+            lse,
+            dst,
+            sel_len,
+            swa_len,
+            staging0,
+            staging1,
+            staging2,
+            signal0,
+            signal1,
+            signal2,
+            rows,
+            shard_capacity,
         ).launch(
             grid=(grid_x, 1, 1),
             block=(self._threads, 1, 1),
@@ -343,6 +388,8 @@ class _Dcp3VarLseReduceScatterLaunch:
         partial: cute.Pointer,
         lse: cute.Pointer,
         dst: cute.Pointer,
+        sel_len: cute.Pointer,
+        swa_len: cute.Pointer,
         staging0: cute.Pointer,
         staging1: cute.Pointer,
         staging2: cute.Pointer,
@@ -371,6 +418,8 @@ class _Dcp3VarLseReduceScatterLaunch:
         partial_base = Int64(partial.toint())
         lse_base = Int64(lse.toint())
         dst_base = Int64(dst.toint())
+        sel_len_base = Int64(sel_len.toint())
+        swa_len_base = Int64(swa_len.toint())
 
         # Entry barrier before overwriting peer staging slots.
         block_pair_barrier(
@@ -411,6 +460,12 @@ class _Dcp3VarLseReduceScatterLaunch:
                     st_global_v4_u32(remote_base + vec_off, v0, v1, v2, v3)
                     if lane == Int64(0):
                         val = _ld_nc_f32(lse_base + ((row * total_heads_i + peer_off_heads + h) << Int64(2)))
+                        if cutlass.const_expr(self._has_key_counts):
+                            kc = _ld_nc_i32(sel_len_base + (row << Int64(2)))
+                            if cutlass.const_expr(self._has_swa_counts):
+                                kc = kc + _ld_nc_i32(swa_len_base + (row << Int64(2)))
+                            if kc <= Int32(0):
+                                val = Float32(float("-inf"))
                         _st_f32(peer_lse_base + (item << Int64(2)), val)
                     item += item_stride
 
@@ -441,6 +496,12 @@ class _Dcp3VarLseReduceScatterLaunch:
                 h = item - row * my_heads_i
                 vec_off = (item * head_vec16 + lane) << Int64(4)
                 own_lse = _ld_nc_f32(lse_base + ((row * total_heads_i + my_off_heads + h) << Int64(2)))
+                if cutlass.const_expr(self._has_key_counts):
+                    kc = _ld_nc_i32(sel_len_base + (row << Int64(2)))
+                    if cutlass.const_expr(self._has_swa_counts):
+                        kc = kc + _ld_nc_i32(swa_len_base + (row << Int64(2)))
+                    if kc <= Int32(0):
+                        own_lse = Float32(float("-inf"))
                 lse0 = _ld_cg_f32(rec0_lse_base + (item << Int64(2)))
                 lse1 = _ld_cg_f32(rec1_lse_base + (item << Int64(2)))
 
@@ -556,6 +617,12 @@ class _Dcp3VarLseReduceScatterLaunch:
                     h = item - row * peer_heads_i
                     if Int64(tidx_u) == Int64(0):
                         val = _ld_nc_f32(lse_base + ((row * total_heads_i + peer_off_heads + h) << Int64(2)))
+                        if cutlass.const_expr(self._has_key_counts):
+                            kc = _ld_nc_i32(sel_len_base + (row << Int64(2)))
+                            if cutlass.const_expr(self._has_swa_counts):
+                                kc = kc + _ld_nc_i32(swa_len_base + (row << Int64(2)))
+                            if kc <= Int32(0):
+                                val = Float32(float("-inf"))
                         _st_f32(peer_lse_base + (item << Int64(2)), val)
                     lane = Int64(tidx_u)
                     while lane < head_vec16:
@@ -590,6 +657,12 @@ class _Dcp3VarLseReduceScatterLaunch:
                 row = item // my_heads_i
                 h = item - row * my_heads_i
                 own_lse = _ld_nc_f32(lse_base + ((row * total_heads_i + my_off_heads + h) << Int64(2)))
+                if cutlass.const_expr(self._has_key_counts):
+                    kc = _ld_nc_i32(sel_len_base + (row << Int64(2)))
+                    if cutlass.const_expr(self._has_swa_counts):
+                        kc = kc + _ld_nc_i32(swa_len_base + (row << Int64(2)))
+                    if kc <= Int32(0):
+                        own_lse = Float32(float("-inf"))
                 lse0 = _ld_cg_f32(rec0_lse_base + (item << Int64(2)))
                 lse1 = _ld_cg_f32(rec1_lse_base + (item << Int64(2)))
                 largest = own_lse
@@ -694,24 +767,32 @@ def get_compiled_dcp3_var_lse_rs(
     dim: int,
     threads: int = 256,
     device_index: int = 0,
+    has_key_counts: bool = False,
+    has_swa_counts: bool = False,
 ) -> Callable:
     del device_index
     h0, h1, h2 = (int(h) for h in head_widths)
-    launch = _Dcp3VarLseReduceScatterLaunch(rank, h0, h1, h2, int(dim), int(threads))
-    key = (int(rank), h0, h1, h2, int(dim), int(threads))
+    hk = bool(has_key_counts)
+    hs = bool(has_swa_counts)
+    launch = _Dcp3VarLseReduceScatterLaunch(rank, h0, h1, h2, int(dim), int(threads), hk, hs)
+    key = (int(rank), h0, h1, h2, int(dim), int(threads), hk, hs)
     raise_if_kernel_resolution_frozen("cute.compile", target=launch, cache_key=key)
     u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
+    i32_ptr = make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4)
     u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
     f32_ptr = make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4)
     raw = b12x_compile(
         launch,
-        u8_ptr, f32_ptr, u8_ptr,
+        u8_ptr, f32_ptr, u8_ptr, i32_ptr, i32_ptr,
         u8_ptr, u8_ptr, u8_ptr,
         u32_ptr, u32_ptr, u32_ptr,
         1, 256, 1,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "flare.dcp3_var_lse_rs", 1, key, labels=("rank", "h0", "h1", "h2", "dim", "threads")
+            "flare.dcp3_var_lse_rs",
+            2,
+            key,
+            labels=("rank", "h0", "h1", "h2", "dim", "threads", "has_key_counts", "has_swa_counts"),
         ),
     )
 
@@ -725,6 +806,8 @@ def get_compiled_dcp3_var_lse_rs(
         rows: int,
         shard_capacity: int,
         blocks: int,
+        sel_len_ptr: int = 16,
+        swa_len_ptr: int = 16,
     ) -> None:
         launch_stream = current_cuda_stream()
         require_min_compute_sms(int(blocks), stream=launch_stream, owner="flare dcp3_var_lse_rs")
@@ -732,6 +815,8 @@ def get_compiled_dcp3_var_lse_rs(
             make_ptr(Uint8, int(partial_ptr), cute.AddressSpace.gmem, assumed_align=16),
             make_ptr(Float32, int(lse_ptr), cute.AddressSpace.gmem, assumed_align=4),
             make_ptr(Uint8, int(dst_ptr), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int32, int(sel_len_ptr), cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Int32, int(swa_len_ptr), cute.AddressSpace.gmem, assumed_align=4),
             make_ptr(Uint8, int(staging_ptrs[0]), cute.AddressSpace.gmem, assumed_align=16),
             make_ptr(Uint8, int(staging_ptrs[1]), cute.AddressSpace.gmem, assumed_align=16),
             make_ptr(Uint8, int(staging_ptrs[2]), cute.AddressSpace.gmem, assumed_align=16),

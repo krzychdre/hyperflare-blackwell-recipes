@@ -203,32 +203,7 @@ def _dcp3_var_lse_rs_op(
     output: torch.Tensor,
     handle: int,
 ) -> None:
-    from hyperflare_recipes.components.collectives import _runtime_in_capture_context, enter_runtime_capture
-
-    owner = _FUSED_OWNERS[handle]
-    rt = owner.runtime
-    launcher = owner._get_fused_launcher()
-    def _run():
-        launcher(
-            partial.data_ptr(),
-            lse.data_ptr(),
-            output.data_ptr(),
-            rt._staging_ptrs,
-            rt._signal_ptrs,
-            rows=owner.rows,
-            shard_capacity=rt.shard_capacity,
-            blocks=rt.blocks,
-        )
-    if (
-        partial.is_cuda
-        and torch.cuda.is_current_stream_capturing()
-        and callable(getattr(rt, "capture", None))
-        and not _runtime_in_capture_context(rt)
-    ):
-        with enter_runtime_capture(rt, stream=torch.cuda.current_stream(partial.device)):
-            _run()
-    else:
-        _run()
+    _FUSED_OWNERS[handle].run_direct(partial, lse, output)
 
 
 @_dcp3_var_lse_rs_op.register_fake
@@ -558,7 +533,7 @@ class PreparedVariableHeadGather:
         self._functional = False
 
         self.runtime = runtime
-        self._fused_launcher = None
+        self._fused_launchers: dict[tuple[bool, bool], object] = {}
         from hyperflare_recipes.components.collectives import _sm_p2p_all_gather
 
         self._use_fused = bool(
@@ -766,6 +741,8 @@ class PreparedVariableLseReduceScatter:
         coordinator,
         name: str,
         staging: tuple[torch.Tensor, torch.Tensor] | None = None,
+        has_key_counts: bool = False,
+        has_swa_counts: bool = False,
     ) -> None:
         from hyperflare_recipes.components.collectives import PreparedAllGather
         from ignition.preparation.tuning import register_finalizer
@@ -800,6 +777,10 @@ class PreparedVariableLseReduceScatter:
         self.total_heads = total_heads
         self.dim = dim
         self.device = partial.device
+        self.has_key_counts = bool(has_key_counts)
+        self.has_swa_counts = bool(has_swa_counts)
+        if self.has_swa_counts and not self.has_key_counts:
+            raise ValueError("has_swa_counts=True requires has_key_counts=True")
         self._layout = _variable_peer_layout(widths, my_rank)
         self.max_pack_heads = total_heads - min(widths)
         self.pack_heads = total_heads - my_heads
@@ -808,7 +789,7 @@ class PreparedVariableLseReduceScatter:
         self._functional = False
 
         self.runtime = runtime
-        self._fused_launcher = None
+        self._fused_launchers: dict[tuple[bool, bool], object] = {}
         from hyperflare_recipes.components.collectives import _sm_p2p_all_gather
 
         self._use_fused = bool(
@@ -864,24 +845,105 @@ class PreparedVariableLseReduceScatter:
         if session is not None and partial.is_cuda:
             register_finalizer(session, self._warmup_triton)
 
-    def _get_fused_launcher(self):
-        if self._fused_launcher is None:
+    def _get_fused_launcher(
+        self,
+        *,
+        has_key_counts: bool | None = None,
+        has_swa_counts: bool | None = None,
+    ):
+        hk = self.has_key_counts if has_key_counts is None else bool(has_key_counts)
+        hs = self.has_swa_counts if has_swa_counts is None else bool(has_swa_counts)
+        if hs and not hk:
+            raise ValueError("has_swa_counts=True requires has_key_counts=True")
+        key = (hk, hs)
+        launcher = self._fused_launchers.get(key)
+        if launcher is None:
             from ._sm_p2p_cute import get_compiled_dcp3_var_lse_rs
 
             with torch.cuda.device(self.device):
-                self._fused_launcher = get_compiled_dcp3_var_lse_rs(
+                launcher = get_compiled_dcp3_var_lse_rs(
                     rank=self.my_rank,
                     head_widths=self.head_widths,
                     dim=self.dim,
                     threads=int(getattr(self.runtime, "threads", 256)),
                     device_index=self.device.index or 0,
+                    has_key_counts=hk,
+                    has_swa_counts=hs,
                 )
-        return self._fused_launcher
+            self._fused_launchers[key] = launcher
+        return launcher
+
+    def warmup_fused_variant(self, *, has_key_counts: bool = False, has_swa_counts: bool = False) -> None:
+        if not self._use_fused or self.device.type != "cuda":
+            return
+        self._get_fused_launcher(has_key_counts=has_key_counts, has_swa_counts=has_swa_counts)
+
+    def run_direct(
+        self,
+        partial: torch.Tensor,
+        lse: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        sel_len: torch.Tensor | None = None,
+        swa_len: torch.Tensor | None = None,
+    ) -> None:
+        """Run the fused SM-P2P LSE reduce-scatter directly on contiguous partial/lse buffers."""
+        from hyperflare_recipes.components.collectives import _runtime_in_capture_context, enter_runtime_capture
+
+        if not self._use_fused:
+            raise RuntimeError("PreparedVariableLseReduceScatter.run_direct requires the fused SM-P2P path")
+        if swa_len is not None and sel_len is None:
+            raise ValueError("PreparedVariableLseReduceScatter.run_direct requires sel_len whenever swa_len is set")
+        hk = sel_len is not None
+        hs = swa_len is not None
+        p_c = partial if partial.is_contiguous() else partial.contiguous()
+        l_c = lse if lse.is_contiguous() else lse.contiguous()
+        sel_ptr = 16
+        swa_ptr = 16
+        if hk:
+            assert sel_len is not None
+            sel_c = sel_len if (sel_len.dtype == torch.int32 and sel_len.is_contiguous()) else sel_len.to(torch.int32).contiguous()
+            sel_ptr = sel_c.data_ptr()
+        if hs:
+            assert swa_len is not None
+            swa_c = swa_len if (swa_len.dtype == torch.int32 and swa_len.is_contiguous()) else swa_len.to(torch.int32).contiguous()
+            swa_ptr = swa_c.data_ptr()
+        rt = self.runtime
+        launcher = self._get_fused_launcher(has_key_counts=hk, has_swa_counts=hs)
+
+        def _run():
+            launcher(
+                p_c.data_ptr(),
+                l_c.data_ptr(),
+                output.data_ptr(),
+                rt._staging_ptrs,
+                rt._signal_ptrs,
+                rows=self.rows,
+                shard_capacity=rt.shard_capacity,
+                blocks=rt.blocks,
+                sel_len_ptr=sel_ptr,
+                swa_len_ptr=swa_ptr,
+            )
+
+        if (
+            p_c.is_cuda
+            and torch.cuda.is_current_stream_capturing()
+            and callable(getattr(rt, "capture", None))
+            and not _runtime_in_capture_context(rt)
+        ):
+            with enter_runtime_capture(rt, stream=torch.cuda.current_stream(p_c.device)):
+                _run()
+        else:
+            _run()
 
     def _warmup_fused(self) -> None:
         if self.device.type != "cuda":
             return
-        self._get_fused_launcher()
+        self._get_fused_launcher(has_key_counts=False, has_swa_counts=False)
+        if self.has_key_counts:
+            self._get_fused_launcher(has_key_counts=True, has_swa_counts=False)
+        if self.has_swa_counts:
+            self._get_fused_launcher(has_key_counts=True, has_swa_counts=True)
 
     def _warmup_triton(self) -> None:
         if self.device.type != "cuda":

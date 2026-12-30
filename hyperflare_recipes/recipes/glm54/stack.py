@@ -1739,6 +1739,7 @@ class PreparedGlm54Stack:
         linear_latent_slab: torch.Tensor | None = None,
         recon_end_sp: torch.Tensor | None = None,
         first_cycle_dedup: list[DCPDedupBundle | None] | None = None,
+        dcp_visible: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if not self._functional:
             raise RuntimeError(
@@ -1801,6 +1802,20 @@ class PreparedGlm54Stack:
                 else _compute_shared_ring_layer_offsets_u64(ring_caches) == self._spec_ring_offsets_host
             )
         )
+        tp6_dcp_decode = (
+            self.dcp is not None
+            and hasattr(self.dcp, "shards")
+            and not getattr(self, "_dcp_recon_prefill", False)
+        )
+        hoisted_eff_swa_lengths = (
+            (
+                chunk_swa_lengths
+                if int(self.dcp.shards.rank) == 0
+                else torch.zeros_like(chunk_swa_lengths)
+            )
+            if tp6_dcp_decode
+            else None
+        )
         if use_batched_stage:
             assert self._spec_ring_layer_offsets_u64 is not None and self._spec_ring_offsets_host is not None
             assert recorded_slab is not None
@@ -1836,6 +1851,8 @@ class PreparedGlm54Stack:
                     token_scale=token_scale,
                     pending_delta=pending_c1_delta,
                     defer_mlp_add=True,
+                    dcp_visible=dcp_visible,
+                    eff_swa_lengths=hoisted_eff_swa_lengths,
                 )
             if pending_c1_delta is not None:
                 hidden = hidden + pending_c1_delta
@@ -1884,6 +1901,8 @@ class PreparedGlm54Stack:
                 token_scale=token_scale,
                 linear_latent_cache=layer_linear_latent,
                 prev_dedup=None if first_cycle_dedup is None else first_cycle_dedup[offset],
+                dcp_visible=dcp_visible,
+                eff_swa_lengths=hoisted_eff_swa_lengths,
             )
             if recorded_slab is not None:
                 flat = chunk_swa_cache.view(-1, LATENT_RECORD_BYTES)
@@ -2394,6 +2413,23 @@ class PreparedGlm54Stack:
         dedup_bundle: DCPDedupBundle | None = None
         use_dedup = bool(getattr(self, "_dcp_dedup_prefill", False) and getattr(self, "_functional", False))
         use_defer = bool(not dcp_prefill and getattr(self, "_functional", False))
+        tp6_dcp_decode = bool(
+            getattr(self, "_functional", False)
+            and self.dcp is not None
+            and hasattr(self.dcp, "shards")
+            and not getattr(self, "_dcp_recon_prefill", False)
+        )
+        hoisted_dcp_visible = (
+            self.dcp.shards.local_tokens(indexed.positions + 1) if tp6_dcp_decode else None
+        )
+        hoisted_indexer_page_table: torch.Tensor | None = None
+        if getattr(self, "_functional", False) and self.mode == "decode" and not dcp_prefill and not dcp_decode:
+            first_indexer = next(
+                (layer.attention.indexer for layer in self.layers if layer.attention.indexer is not None),
+                None,
+            )
+            if first_indexer is not None and not getattr(first_indexer, "_dcp_recon_prefill", False):
+                hoisted_indexer_page_table = first_indexer._build_page_table(indexed, int(hidden.shape[0]))
         pending_delta: torch.Tensor | None = None
         for index in range(0, self.loop_start):
             lin_lat, lin_idx = _reconstruct_for_layer(index, hidden)
@@ -2411,6 +2447,8 @@ class PreparedGlm54Stack:
                     return_dedup=use_dedup,
                     pending_delta=pending_delta,
                     defer_mlp_add=True,
+                    dcp_visible=hoisted_dcp_visible,
+                    indexer_page_table=hoisted_indexer_page_table,
                 )
                 if use_dedup:
                     hidden, topk_indices, selected_lengths, dedup_bundle, pending_delta = layer_res
@@ -2428,6 +2466,8 @@ class PreparedGlm54Stack:
                     linear_index_cache=lin_idx,
                     prev_dedup=dedup_bundle,
                     return_dedup=use_dedup,
+                    dcp_visible=hoisted_dcp_visible,
+                    indexer_page_table=hoisted_indexer_page_table,
                 )
                 if use_dedup:
                     hidden, topk_indices, selected_lengths, dedup_bundle = layer_res
@@ -2460,6 +2500,8 @@ class PreparedGlm54Stack:
                     return_dedup=use_dedup,
                     pending_delta=pending_delta,
                     defer_mlp_add=True,
+                    dcp_visible=hoisted_dcp_visible,
+                    indexer_page_table=hoisted_indexer_page_table,
                 )
                 if use_dedup:
                     hidden, topk_indices, selected_lengths, dedup_bundle, pending_delta = layer_res
@@ -2477,6 +2519,8 @@ class PreparedGlm54Stack:
                     linear_index_cache=lin_idx,
                     prev_dedup=dedup_bundle,
                     return_dedup=use_dedup,
+                    dcp_visible=hoisted_dcp_visible,
+                    indexer_page_table=hoisted_indexer_page_table,
                 )
                 if use_dedup:
                     hidden, topk_indices, selected_lengths, dedup_bundle = layer_res
@@ -2504,6 +2548,7 @@ class PreparedGlm54Stack:
                 linear_latent_slab=linear_latent_slab,
                 recon_end_sp=full_end_sp,
                 first_cycle_dedup=first_cycle_dedup if use_dedup else None,
+                dcp_visible=hoisted_dcp_visible,
             )
         else:
             if dcp_decode:
@@ -2523,6 +2568,11 @@ class PreparedGlm54Stack:
                     indexed.requests,
                     indexed.swa_block_table,
                 )
+            hoisted_eff_swa_lengths = (
+                (swa_lengths if int(self.dcp.shards.rank) == 0 else torch.zeros_like(swa_lengths))
+                if tp6_dcp_decode
+                else None
+            )
             for offset, cycle1_layer in enumerate(self.cycle1_layers):
                 prev_topk, prev_len = first_cycle_topk[offset]
                 lin_lat = None
@@ -2549,6 +2599,8 @@ class PreparedGlm54Stack:
                         prev_dedup=first_cycle_dedup[offset] if use_dedup else None,
                         pending_delta=pending_delta,
                         defer_mlp_add=True,
+                        dcp_visible=hoisted_dcp_visible,
+                        eff_swa_lengths=hoisted_eff_swa_lengths,
                     )
                 else:
                     hidden, _, _ = cycle1_layer(
@@ -2562,6 +2614,8 @@ class PreparedGlm54Stack:
                         token_scale=token_scale,
                         linear_latent_cache=lin_lat,
                         prev_dedup=first_cycle_dedup[offset] if use_dedup else None,
+                        dcp_visible=hoisted_dcp_visible,
+                        eff_swa_lengths=hoisted_eff_swa_lengths,
                     )
             if pending_delta is not None:
                 hidden = hidden + pending_delta
@@ -2587,6 +2641,8 @@ class PreparedGlm54Stack:
                     return_dedup=use_dedup,
                     pending_delta=pending_delta,
                     defer_mlp_add=True,
+                    dcp_visible=hoisted_dcp_visible,
+                    indexer_page_table=hoisted_indexer_page_table,
                 )
                 if use_dedup:
                     hidden, topk_indices, selected_lengths, dedup_bundle, pending_delta = layer_res
@@ -2604,6 +2660,8 @@ class PreparedGlm54Stack:
                     linear_index_cache=lin_idx,
                     prev_dedup=dedup_bundle,
                     return_dedup=use_dedup,
+                    dcp_visible=hoisted_dcp_visible,
+                    indexer_page_table=hoisted_indexer_page_table,
                 )
                 if use_dedup:
                     hidden, topk_indices, selected_lengths, dedup_bundle = layer_res

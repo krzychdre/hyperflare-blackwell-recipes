@@ -11,13 +11,17 @@ from pathlib import Path
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
+from b12x.attention._shared.mrope import pack_mrope_axes_mask
 from hyperflare_recipes.components.pdl_compile import supports_triton_pdl
 from ignition.preparation.triton import warmup_triton
 
 _WARMED_NORMS: set[tuple[object, ...]] = set()
 _Q_LORA_RANK = 2048
 _KV_LORA_RANK = 512
+_ROPE_DIM = 64
+_DEFAULT_MROPE_SECTION = (11, 11, 10)
 
 
 def _rms_num_warps(block_size: int) -> int:
@@ -151,6 +155,150 @@ def _glm54_fused_qkv_norm_1d_kernel(
     rmsk = tl.rsqrt(tl.sum(xk * xk, axis=0) / 512.0 + KV_EPS)
     nk = (xk * rmsk).to(tl.bfloat16).to(tl.float32)
     tl.store(OutKV + row * okv_stride + offs_k, (wk * nk).to(tl.bfloat16))
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit
+def _round_fp32_to_bf16(value):
+    """Exact bit-for-bit match to b12x.attention._shared.mrope._round_fp32_to_bf16."""
+    bits = value.to(tl.uint32, bitcast=True)
+    rounding_bias = 0x7FFF + ((bits >> 16) & 1)
+    rounded_bits = (bits + rounding_bias) & 0xFFFF0000
+    return rounded_bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _glm54_mrope_qk_kernel(
+    QIn,
+    QOut,
+    KIn,
+    KOut,
+    Pos,
+    InvFreq,
+    q_in_row_stride,
+    q_in_head_stride,
+    q_out_row_stride,
+    q_out_head_stride,
+    k_in_row_stride,
+    k_out_row_stride,
+    pos_axis_stride,
+    pos_tok_stride,
+    NUM_Q_HEADS: tl.constexpr,
+    HAS_Q: tl.constexpr,
+    POSITION_AXES: tl.constexpr,
+    AXES_MASK_LO: tl.constexpr,
+    AXES_MASK_HI: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    """0-ULP Blackwell-PDL interleaved 1D/3D MRoPE writing directly to Q/K destinations.
+
+    Unlike b12x._mrope_qk_kernel (which leaves inactive pos < 0 rows untouched and forces
+    callers to pre-zero outputs), this kernel explicitly stores BF16 0.0 on inactive rows,
+    allowing callers to write directly into uninitialized absorbed_query[:, :, 512:] and k_pe
+    without torch.zeros or torch.cat.
+    """
+    HALF: tl.constexpr = 32
+    tok = tl.program_id(0).to(tl.int64)
+    block_y = tl.program_id(1)
+    p = tl.arange(0, HALF)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+
+    if POSITION_AXES == 1:
+        pos0 = tl.load(Pos + tok * pos_tok_stride).to(tl.int64)
+        inactive = pos0 < 0
+        pos = tl.full((HALF,), 0.0, tl.float32) + pos0.to(tl.float32)
+    else:
+        pos_t = tl.load(Pos + tok * pos_tok_stride).to(tl.int64)
+        pos_h = tl.load(Pos + pos_axis_stride + tok * pos_tok_stride).to(tl.int64)
+        pos_w = tl.load(Pos + 2 * pos_axis_stride + tok * pos_tok_stride).to(tl.int64)
+        inactive = (pos_t < 0) | (pos_h < 0) | (pos_w < 0)
+        pair_shift = 2 * (p & 15)
+        axis = tl.where(p < 16, (AXES_MASK_LO >> pair_shift) & 3, (AXES_MASK_HI >> pair_shift) & 3)
+        pos = tl.where(
+            axis == 0,
+            pos_t.to(tl.float32),
+            tl.where(axis == 1, pos_h.to(tl.float32), pos_w.to(tl.float32)),
+        )
+
+    is_q = HAS_Q and (block_y < NUM_Q_HEADS)
+    if inactive:
+        zeros = tl.zeros((HALF,), dtype=tl.bfloat16)
+        if is_q:
+            dst = QOut + tok * q_out_row_stride + block_y.to(tl.int64) * q_out_head_stride
+            tl.store(dst + p, zeros)
+            tl.store(dst + HALF + p, zeros)
+        else:
+            dst = KOut + tok * k_out_row_stride
+            tl.store(dst + p, zeros)
+            tl.store(dst + HALF + p, zeros)
+        if ENABLE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
+
+    inv_f = tl.load(InvFreq + p).to(tl.float32)
+    angle = pos * inv_f
+    c = _round_fp32_to_bf16(libdevice.cos(angle))
+    s = _round_fp32_to_bf16(libdevice.sin(angle))
+
+    if is_q:
+        h64 = block_y.to(tl.int64)
+        src = QIn + tok * q_in_row_stride + h64 * q_in_head_stride
+        dst = QOut + tok * q_out_row_stride + h64 * q_out_head_stride
+    else:
+        src = KIn + tok * k_in_row_stride
+        dst = KOut + tok * k_out_row_stride
+
+    x0 = tl.load(src + 2 * p).to(tl.float32)
+    x1 = tl.load(src + 2 * p + 1).to(tl.float32)
+    y0 = _round_fp32_to_bf16(_round_fp32_to_bf16(x0 * c) - _round_fp32_to_bf16(x1 * s)).to(tl.bfloat16)
+    y1 = _round_fp32_to_bf16(_round_fp32_to_bf16(x1 * c) + _round_fp32_to_bf16(x0 * s)).to(tl.bfloat16)
+    tl.store(dst + p, y0)
+    tl.store(dst + HALF + p, y1)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit
+def _glm54_fused_mtp_input_norm_kernel(
+    Emb,
+    PrevH,
+    Pos,
+    We,
+    Wh,
+    OutJoined,
+    e_stride,
+    h_stride,
+    o_stride,
+    N: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    MASK_POS_ZERO: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    """Fused 2D single-pass PDL enorm(6144) + hnorm(6144) -> joined[tokens, 12288]."""
+    row = tl.program_id(0).to(tl.int64)
+    which = tl.program_id(1)
+    offs = tl.arange(0, BLOCK)
+    mask = offs < N
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    if which == 0:
+        x = tl.load(Emb + row * e_stride + offs, mask=mask, other=0.0).to(tl.float32)
+        if MASK_POS_ZERO:
+            pos = tl.load(Pos + row).to(tl.int64)
+            x = tl.where(pos == 0, 0.0, x)
+        w = tl.load(We + offs, mask=mask, other=0.0).to(tl.float32)
+        rms = tl.rsqrt(tl.sum(x * x, axis=0) / N + EPS)
+        normed = (x * rms).to(tl.bfloat16).to(tl.float32)
+        tl.store(OutJoined + row * o_stride + offs, (w * normed).to(tl.bfloat16), mask=mask)
+    else:
+        x = tl.load(PrevH + row * h_stride + offs, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(Wh + offs, mask=mask, other=0.0).to(tl.float32)
+        rms = tl.rsqrt(tl.sum(x * x, axis=0) / N + EPS)
+        normed = (x * rms).to(tl.bfloat16).to(tl.float32)
+        tl.store(OutJoined + row * o_stride + N + offs, (w * normed).to(tl.bfloat16), mask=mask)
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -327,6 +475,258 @@ def _glm54_fused_qkv_rms_norm_fake(
     )
 
 
+def _cpu_mrope_qk(
+    q_in: torch.Tensor | None,
+    k_in: torch.Tensor,
+    pos_ids: torch.Tensor,
+    inv_freq: torch.Tensor,
+    *,
+    mrope_section: tuple[int, int, int],
+    position_axes: int,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """Exact BF16/FP32 CPU reference matching b12x._mrope_qk_kernel + zeroing inactive pos < 0 rows."""
+    rows = int(k_in.shape[0])
+    half = _ROPE_DIM // 2
+    if position_axes == 1:
+        pos0 = pos_ids.reshape(rows).to(torch.int64)
+        inactive = pos0 < 0
+        pos = pos0.to(torch.float32).unsqueeze(-1).expand(rows, half)
+    else:
+        pos_t = pos_ids[0].to(torch.int64)
+        pos_h = pos_ids[1].to(torch.int64)
+        pos_w = pos_ids[2].to(torch.int64)
+        inactive = (pos_t < 0) | (pos_h < 0) | (pos_w < 0)
+        mask = pack_mrope_axes_mask(mrope_section)
+        axes = torch.tensor([(mask >> (2 * p)) & 3 for p in range(half)], dtype=torch.int64, device=pos_ids.device)
+        pos = torch.where(
+            axes[None, :] == 0,
+            pos_t.to(torch.float32)[:, None],
+            torch.where(axes[None, :] == 1, pos_h.to(torch.float32)[:, None], pos_w.to(torch.float32)[:, None]),
+        )
+    angles = pos * inv_freq.to(torch.float32)[None, :]
+    c = torch.cos(angles).to(torch.bfloat16).to(torch.float32)
+    s = torch.sin(angles).to(torch.bfloat16).to(torch.float32)
+
+    def _rot(x: torch.Tensor, is_3d: bool) -> torch.Tensor:
+        x0 = x[..., 0::2].to(torch.float32)
+        x1 = x[..., 1::2].to(torch.float32)
+        cc = c[:, None, :] if is_3d else c
+        ss = s[:, None, :] if is_3d else s
+        y0 = ((x0 * cc).to(torch.bfloat16).to(torch.float32) - (x1 * ss).to(torch.bfloat16).to(torch.float32)).to(
+            torch.bfloat16
+        )
+        y1 = ((x1 * cc).to(torch.bfloat16).to(torch.float32) + (x0 * ss).to(torch.bfloat16).to(torch.float32)).to(
+            torch.bfloat16
+        )
+        out = torch.cat((y0, y1), dim=-1)
+        mask_in = inactive[:, None, None] if is_3d else inactive[:, None]
+        return torch.where(mask_in, torch.zeros_like(out), out)
+
+    k_out = _rot(k_in, False)
+    q_out = None if q_in is None else _rot(q_in, True)
+    return q_out, k_out
+
+
+@torch.library.custom_op("flare::glm54_mrope_qk", mutates_args=("absorbed_query", "k_out"))
+def _glm54_mrope_qk_op(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    pos_ids: torch.Tensor,
+    inv_freq: torch.Tensor,
+    absorbed_query: torch.Tensor,
+    k_out: torch.Tensor,
+    q_col_offset: int,
+    position_axes: int,
+    axes_mask_lo: int,
+    axes_mask_hi: int,
+) -> None:
+    rows, heads = int(q_in.shape[0]), int(q_in.shape[1])
+    if rows == 0:
+        return
+    if not q_in.is_cuda or q_in.dtype != torch.bfloat16 or k_in.dtype != torch.bfloat16:
+        section = _DEFAULT_MROPE_SECTION
+        axes_mask = (int(axes_mask_lo) & 0xFFFFFFFF) | ((int(axes_mask_hi) & 0xFFFFFFFF) << 32)
+        if position_axes == 3 and axes_mask != pack_mrope_axes_mask(section):
+            # Reconstruct per-pair axes from axes_mask directly on CPU.
+            half = _ROPE_DIM // 2
+            pos_t, pos_h, pos_w = pos_ids[0].to(torch.int64), pos_ids[1].to(torch.int64), pos_ids[2].to(torch.int64)
+            inactive = (pos_t < 0) | (pos_h < 0) | (pos_w < 0)
+            axes = torch.tensor([(axes_mask >> (2 * p)) & 3 for p in range(half)], dtype=torch.int64)
+            pos = torch.where(
+                axes[None, :] == 0,
+                pos_t.to(torch.float32)[:, None],
+                torch.where(axes[None, :] == 1, pos_h.to(torch.float32)[:, None], pos_w.to(torch.float32)[:, None]),
+            )
+            angles = pos * inv_freq.to(torch.float32)[None, :]
+            c = torch.cos(angles).to(torch.bfloat16).to(torch.float32)
+            s = torch.sin(angles).to(torch.bfloat16).to(torch.float32)
+            for src, dst, is_3d in ((q_in, absorbed_query[:, :, q_col_offset : q_col_offset + _ROPE_DIM], True), (k_in, k_out, False)):
+                x0, x1 = src[..., 0::2].float(), src[..., 1::2].float()
+                cc = c[:, None, :] if is_3d else c
+                ss = s[:, None, :] if is_3d else s
+                y0 = ((x0 * cc).bfloat16().float() - (x1 * ss).bfloat16().float()).bfloat16()
+                y1 = ((x1 * cc).bfloat16().float() + (x0 * ss).bfloat16().float()).bfloat16()
+                out = torch.cat((y0, y1), dim=-1)
+                m = inactive[:, None, None] if is_3d else inactive[:, None]
+                dst.copy_(torch.where(m, torch.zeros_like(out), out))
+            return
+        q_rot, k_rot = _cpu_mrope_qk(
+            q_in, k_in, pos_ids, inv_freq, mrope_section=section, position_axes=position_axes
+        )
+        assert q_rot is not None
+        absorbed_query[:, :, q_col_offset : q_col_offset + _ROPE_DIM].copy_(q_rot)
+        k_out.copy_(k_rot)
+        return
+    q_dst = absorbed_query[:, :, q_col_offset : q_col_offset + _ROPE_DIM]
+    pos_axis_stride = int(pos_ids.stride(0)) if position_axes == 3 else 0
+    pos_tok_stride = int(pos_ids.stride(1)) if position_axes == 3 else int(pos_ids.stride(0))
+    pdl = supports_triton_pdl(q_in.device)
+    kwargs = {"launch_pdl": True} if pdl else {}
+    _glm54_mrope_qk_kernel[(rows, heads + 1)](
+        q_in,
+        q_dst,
+        k_in,
+        k_out,
+        pos_ids,
+        inv_freq,
+        int(q_in.stride(0)),
+        int(q_in.stride(1)),
+        int(q_dst.stride(0)),
+        int(q_dst.stride(1)),
+        int(k_in.stride(0)),
+        int(k_out.stride(0)),
+        pos_axis_stride,
+        pos_tok_stride,
+        NUM_Q_HEADS=heads,
+        HAS_Q=True,
+        POSITION_AXES=position_axes,
+        AXES_MASK_LO=int(axes_mask_lo),
+        AXES_MASK_HI=int(axes_mask_hi),
+        ENABLE_PDL=pdl,
+        num_warps=1,
+        **kwargs,
+    )
+
+
+@_glm54_mrope_qk_op.register_fake
+def _glm54_mrope_qk_fake(
+    q_in, k_in, pos_ids, inv_freq, absorbed_query, k_out, q_col_offset, position_axes, axes_mask_lo, axes_mask_hi
+) -> None:
+    pass
+
+
+@torch.library.custom_op("flare::glm54_mrope_k", mutates_args=())
+def _glm54_mrope_k_op(
+    k_in: torch.Tensor,
+    pos_ids: torch.Tensor,
+    inv_freq: torch.Tensor,
+    position_axes: int,
+    axes_mask_lo: int,
+    axes_mask_hi: int,
+) -> torch.Tensor:
+    rows = int(k_in.shape[0])
+    out = torch.empty((rows, _ROPE_DIM), dtype=k_in.dtype, device=k_in.device)
+    if rows == 0:
+        return out
+    if not k_in.is_cuda or k_in.dtype != torch.bfloat16:
+        _, k_rot = _cpu_mrope_qk(
+            None, k_in, pos_ids, inv_freq, mrope_section=_DEFAULT_MROPE_SECTION, position_axes=position_axes
+        )
+        return k_rot
+    pos_axis_stride = int(pos_ids.stride(0)) if position_axes == 3 else 0
+    pos_tok_stride = int(pos_ids.stride(1)) if position_axes == 3 else int(pos_ids.stride(0))
+    pdl = supports_triton_pdl(k_in.device)
+    kwargs = {"launch_pdl": True} if pdl else {}
+    _glm54_mrope_qk_kernel[(rows, 1)](
+        k_in,
+        out,
+        k_in,
+        out,
+        pos_ids,
+        inv_freq,
+        int(k_in.stride(0)),
+        0,
+        int(out.stride(0)),
+        0,
+        int(k_in.stride(0)),
+        int(out.stride(0)),
+        pos_axis_stride,
+        pos_tok_stride,
+        NUM_Q_HEADS=0,
+        HAS_Q=False,
+        POSITION_AXES=position_axes,
+        AXES_MASK_LO=int(axes_mask_lo),
+        AXES_MASK_HI=int(axes_mask_hi),
+        ENABLE_PDL=pdl,
+        num_warps=1,
+        **kwargs,
+    )
+    return out
+
+
+@_glm54_mrope_k_op.register_fake
+def _glm54_mrope_k_fake(k_in, pos_ids, inv_freq, position_axes, axes_mask_lo, axes_mask_hi) -> torch.Tensor:
+    return torch.empty((k_in.shape[0], _ROPE_DIM), dtype=k_in.dtype, device=k_in.device)
+
+
+@torch.library.custom_op("flare::glm54_fused_mtp_input_norm", mutates_args=())
+def _glm54_fused_mtp_input_norm_op(
+    embedded: torch.Tensor,
+    prev_hidden: torch.Tensor,
+    positions: torch.Tensor,
+    enorm_weight: torch.Tensor,
+    hnorm_weight: torch.Tensor,
+    eps: float,
+    mask_position_zero: bool,
+) -> torch.Tensor:
+    rows, n = int(embedded.shape[0]), int(embedded.shape[1])
+    if (
+        not embedded.is_cuda
+        or embedded.dtype != torch.bfloat16
+        or prev_hidden.dtype != torch.bfloat16
+        or enorm_weight.dtype != torch.bfloat16
+        or hnorm_weight.dtype != torch.bfloat16
+    ):
+        emb = embedded.masked_fill((positions == 0)[:, None], 0) if mask_position_zero else embedded
+        return torch.cat(
+            (_cpu_rms_norm_rbw(emb, enorm_weight, eps), _cpu_rms_norm_rbw(prev_hidden, hnorm_weight, eps)),
+            dim=-1,
+        )
+    out = torch.empty((rows, 2 * n), dtype=torch.bfloat16, device=embedded.device)
+    if rows == 0:
+        return out
+    block = triton.next_power_of_2(n)
+    nw = _rms_num_warps(block)
+    pdl = supports_triton_pdl(embedded.device)
+    kwargs = {"launch_pdl": True} if pdl else {}
+    _glm54_fused_mtp_input_norm_kernel[(rows, 2)](
+        embedded,
+        prev_hidden,
+        positions,
+        enorm_weight,
+        hnorm_weight,
+        out,
+        int(embedded.stride(0)),
+        int(prev_hidden.stride(0)),
+        int(out.stride(0)),
+        N=n,
+        EPS=eps,
+        BLOCK=block,
+        MASK_POS_ZERO=bool(mask_position_zero),
+        ENABLE_PDL=pdl,
+        num_warps=nw,
+        **kwargs,
+    )
+    return out
+
+
+@_glm54_fused_mtp_input_norm_op.register_fake
+def _glm54_fused_mtp_input_norm_fake(
+    embedded, prev_hidden, positions, enorm_weight, hnorm_weight, eps, mask_position_zero
+) -> torch.Tensor:
+    return torch.empty((embedded.shape[0], 2 * embedded.shape[1]), dtype=embedded.dtype, device=embedded.device)
+
+
 def glm54_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     return _glm54_rms_norm_op(x, weight, float(eps))
 
@@ -348,6 +748,69 @@ def glm54_fused_qkv_rms_norm(
     kv_eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return _glm54_fused_qkv_rms_norm_op(projected, q_weight, kv_weight, float(q_eps), float(kv_eps))
+
+
+def glm54_mrope_qk(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    pos_ids: torch.Tensor,
+    inv_freq: torch.Tensor,
+    absorbed_query: torch.Tensor,
+    k_out: torch.Tensor,
+    *,
+    q_col_offset: int = _KV_LORA_RANK,
+    mrope_section: tuple[int, int, int] = _DEFAULT_MROPE_SECTION,
+    position_axes: int | None = None,
+) -> None:
+    resolved_axes = (1 if pos_ids.ndim == 1 else 3) if position_axes is None else int(position_axes)
+    axes_mask = pack_mrope_axes_mask(mrope_section) if resolved_axes == 3 else 0
+    _glm54_mrope_qk_op(
+        q_in,
+        k_in,
+        pos_ids,
+        inv_freq,
+        absorbed_query,
+        k_out,
+        int(q_col_offset),
+        resolved_axes,
+        int(axes_mask & 0xFFFFFFFF),
+        int((axes_mask >> 32) & 0xFFFFFFFF),
+    )
+
+
+def glm54_mrope_k(
+    k_in: torch.Tensor,
+    pos_ids: torch.Tensor,
+    inv_freq: torch.Tensor,
+    *,
+    mrope_section: tuple[int, int, int] = _DEFAULT_MROPE_SECTION,
+    position_axes: int | None = None,
+) -> torch.Tensor:
+    resolved_axes = (1 if pos_ids.ndim == 1 else 3) if position_axes is None else int(position_axes)
+    axes_mask = pack_mrope_axes_mask(mrope_section) if resolved_axes == 3 else 0
+    return _glm54_mrope_k_op(
+        k_in,
+        pos_ids,
+        inv_freq,
+        resolved_axes,
+        int(axes_mask & 0xFFFFFFFF),
+        int((axes_mask >> 32) & 0xFFFFFFFF),
+    )
+
+
+def glm54_fused_mtp_input_norm(
+    embedded: torch.Tensor,
+    prev_hidden: torch.Tensor,
+    positions: torch.Tensor,
+    enorm_weight: torch.Tensor,
+    hnorm_weight: torch.Tensor,
+    eps: float,
+    *,
+    mask_position_zero: bool = True,
+) -> torch.Tensor:
+    return _glm54_fused_mtp_input_norm_op(
+        embedded, prev_hidden, positions, enorm_weight, hnorm_weight, float(eps), bool(mask_position_zero)
+    )
 
 
 def warmup_glm54_norms(
@@ -432,12 +895,114 @@ def warmup_glm54_norms(
             num_warps=8,
             **kwargs,
         )
+        axes_mask = pack_mrope_axes_mask(_DEFAULT_MROPE_SECTION)
+        axes_mask_lo = int(axes_mask & 0xFFFFFFFF)
+        axes_mask_hi = int((axes_mask >> 32) & 0xFFFFFFFF)
+        k_in = torch.empty((1, _ROPE_DIM), dtype=torch.bfloat16, device=dev)
+        k_out = torch.empty((1, _ROPE_DIM), dtype=torch.bfloat16, device=dev)
+        inv_freq = torch.empty((_ROPE_DIM // 2,), dtype=torch.float32, device=dev)
+        pos_3d = torch.zeros((3, 1), dtype=torch.int64, device=dev)
+        pos_1d = torch.zeros((1,), dtype=torch.int64, device=dev)
+        for pos_axes, pos_buf, ax_stride, tok_stride in (
+            (3, pos_3d, int(pos_3d.stride(0)), int(pos_3d.stride(1))),
+            (1, pos_1d, 0, int(pos_1d.stride(0))),
+        ):
+            m_lo = axes_mask_lo if pos_axes == 3 else 0
+            m_hi = axes_mask_hi if pos_axes == 3 else 0
+            for num_q_heads in (8, 10, 11, 16):
+                q_in = torch.empty((1, num_q_heads, _ROPE_DIM), dtype=torch.bfloat16, device=dev)
+                q_out = torch.empty((1, num_q_heads, _ROPE_DIM), dtype=torch.bfloat16, device=dev)
+                warmup_triton(
+                    _glm54_mrope_qk_kernel,
+                    (
+                        q_in,
+                        q_out,
+                        k_in,
+                        k_out,
+                        pos_buf,
+                        inv_freq,
+                        int(q_in.stride(0)),
+                        int(q_in.stride(1)),
+                        int(q_out.stride(0)),
+                        int(q_out.stride(1)),
+                        int(k_in.stride(0)),
+                        int(k_out.stride(0)),
+                        ax_stride,
+                        tok_stride,
+                    ),
+                    (1, num_q_heads + 1),
+                    NUM_Q_HEADS=num_q_heads,
+                    HAS_Q=True,
+                    POSITION_AXES=pos_axes,
+                    AXES_MASK_LO=m_lo,
+                    AXES_MASK_HI=m_hi,
+                    ENABLE_PDL=pdl,
+                    num_warps=1,
+                    **kwargs,
+                )
+            warmup_triton(
+                _glm54_mrope_qk_kernel,
+                (
+                    k_in,
+                    k_out,
+                    k_in,
+                    k_out,
+                    pos_buf,
+                    inv_freq,
+                    0,
+                    0,
+                    0,
+                    0,
+                    int(k_in.stride(0)),
+                    int(k_out.stride(0)),
+                    ax_stride,
+                    tok_stride,
+                ),
+                (1, 1),
+                NUM_Q_HEADS=0,
+                HAS_Q=False,
+                POSITION_AXES=pos_axes,
+                AXES_MASK_LO=m_lo,
+                AXES_MASK_HI=m_hi,
+                ENABLE_PDL=pdl,
+                num_warps=1,
+                **kwargs,
+            )
+        joined = torch.empty((1, 2 * int(hidden_size)), dtype=torch.bfloat16, device=dev)
+        pos_i32 = torch.zeros((1,), dtype=torch.int32, device=dev)
+        for mask_pos_zero in (True, False):
+            warmup_triton(
+                _glm54_fused_mtp_input_norm_kernel,
+                (
+                    r,
+                    d,
+                    pos_i32,
+                    wh,
+                    wh,
+                    joined,
+                    int(r.stride(0)),
+                    int(d.stride(0)),
+                    int(joined.stride(0)),
+                ),
+                (1, 2),
+                N=int(hidden_size),
+                EPS=float(eps),
+                BLOCK=block_h,
+                MASK_POS_ZERO=mask_pos_zero,
+                ENABLE_PDL=pdl,
+                num_warps=nw_h,
+                **kwargs,
+            )
     _WARMED_NORMS.add(key)
 
 
 __all__ = [
     "glm54_add_rms_norm",
+    "glm54_fused_mtp_input_norm",
     "glm54_fused_qkv_rms_norm",
+    "glm54_mrope_k",
+    "glm54_mrope_qk",
     "glm54_rms_norm",
+    "pack_mrope_axes_mask",
     "warmup_glm54_norms",
 ]

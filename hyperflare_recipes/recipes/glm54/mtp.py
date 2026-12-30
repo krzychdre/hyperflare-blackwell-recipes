@@ -16,6 +16,7 @@ from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+from ignition.preparation.tuning import register_finalizer
 
 from .contract import PAGE_RECORDS, VOCABULARY
 from .dcp import compute_dcp_token_slots
@@ -23,7 +24,7 @@ from .indexer import IndexMetadata
 from .mla import HIDDEN_SIZE, NUM_HEADS, MLAScratch, PreparedGlm54MLA, _output_width, _projection_activation_mode
 from .model import Glm54Attention, Glm54Config, Glm54MoE, Glm54TextConfig
 from .moe import SUPPORTED_WORLD_SIZES, MoeScratch, PreparedGlm54Moe
-from .norms import glm54_add_rms_norm, glm54_rms_norm
+from .norms import glm54_add_rms_norm, glm54_fused_mtp_input_norm, glm54_rms_norm, warmup_glm54_norms
 from .sharding import TP6_FUSED_REDUCE_MAX_ROWS, max_local_attention_heads
 from .state import MLAState
 
@@ -348,14 +349,18 @@ def _draft_inputs(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Normalize token embeddings and previous hidden states and concatenate into [tokens, 12288]."""
+    if out is None:
+        return glm54_fused_mtp_input_norm(
+            embedded,
+            prev_hidden,
+            positions,
+            enorm_weight,
+            hnorm_weight,
+            eps,
+            mask_position_zero=mask_position_zero,
+        )
     if mask_position_zero:
         embedded = embedded.masked_fill((positions == 0)[:, None], 0)
-    if out is None:
-        enorm_out = torch.empty_like(embedded)
-        hnorm_out = torch.empty_like(prev_hidden)
-        rms_norm(embedded, enorm_weight, enorm_out, eps, round_before_weight=True)
-        rms_norm(prev_hidden, hnorm_weight, hnorm_out, eps, round_before_weight=True)
-        return torch.cat((enorm_out, hnorm_out), dim=-1)
     rms_norm(embedded, enorm_weight, out[:, :HIDDEN_SIZE], eps, round_before_weight=True)
     rms_norm(prev_hidden, hnorm_weight, out[:, HIDDEN_SIZE:], eps, round_before_weight=True)
     return out
@@ -523,6 +528,11 @@ class PreparedGlm54MTP:
             dcp=dcp,
             layer_index=text_config.num_hidden_layers,
         )
+        if device.type == "cuda" and session is not None:
+            register_finalizer(
+                session,
+                lambda d=device, e=self.eps: warmup_glm54_norms(d, hidden_size=HIDDEN_SIZE, eps=e),
+            )
 
         self.fused_attention_reduce = False
         self.fused_mlp_reduce = False

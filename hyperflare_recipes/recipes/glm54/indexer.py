@@ -728,7 +728,7 @@ class PreparedGlm54Indexer:
         return expanded.reshape(table.shape[0], self.index_blocks)
 
     def _build_page_table(self, metadata: IndexMetadata, rows: int) -> torch.Tensor:
-        if self.mode == "prefill":
+        if self.mode == "prefill" or int(metadata.block_table.shape[0]) == 1:
             base = self._expand_block_table(metadata.block_table[:1])
             return base.expand(rows, -1)
         gathered = metadata.block_table[metadata.requests.long()]
@@ -814,6 +814,8 @@ class PreparedGlm54Indexer:
         prev_end_sp: torch.Tensor | None = None,
         linear_index_cache: torch.Tensor | None = None,
         linear_page_table: torch.Tensor | None = None,
+        dcp_visible: torch.Tensor | None = None,
+        page_table_override: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         result, _ = self.forward(
             source,
@@ -823,6 +825,8 @@ class PreparedGlm54Indexer:
             prev_end_sp=prev_end_sp,
             linear_index_cache=linear_index_cache,
             linear_page_table=linear_page_table,
+            dcp_visible=dcp_visible,
+            page_table_override=page_table_override,
         )
         return result
 
@@ -960,6 +964,8 @@ class PreparedGlm54Indexer:
         prev_end_sp: torch.Tensor | None = None,
         linear_index_cache: torch.Tensor | None = None,
         linear_page_table: torch.Tensor | None = None,
+        dcp_visible: torch.Tensor | None = None,
+        page_table_override: torch.Tensor | None = None,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], IndexScratch | None]:
         if self.dcp is not None and not hasattr(self.dcp, "shards") and self.mode == "decode":
             raise RuntimeError(
@@ -981,7 +987,11 @@ class PreparedGlm54Indexer:
         pos_ids = self._position_ids(metadata)
         inv_freq = self.inv_freq if self.apply_mrope else None
         if self.dcp is not None and hasattr(self.dcp, "shards") and not getattr(self, "_dcp_recon_prefill", False):
-            cache_lengths = self.dcp.shards.local_tokens(metadata.positions + 1)
+            cache_lengths = (
+                dcp_visible
+                if dcp_visible is not None
+                else self.dcp.shards.local_tokens(metadata.positions + 1)
+            )
         else:
             cache_lengths = (metadata.positions + 1).clamp_min(0).to(torch.int32)
         selected_lengths = cache_lengths.clamp_max(self.index_topk)
@@ -1068,7 +1078,11 @@ class PreparedGlm54Indexer:
                 page_table = linear_page_table[:1, : self.index_blocks].contiguous().expand(rows, -1)
                 flat_cache = linear_index_cache.view(linear_index_cache.shape[0], -1)
             else:
-                page_table = self._build_page_table(metadata, rows)
+                page_table = (
+                    page_table_override
+                    if page_table_override is not None
+                    else self._build_page_table(metadata, rows)
+                )
                 flat_cache = self.cache.view(self.cache.shape[0], -1)
             if self.dcp is not None and hasattr(self.dcp, "shards"):
                 assert self.dcp_topk is not None

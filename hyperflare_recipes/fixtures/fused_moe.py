@@ -87,7 +87,11 @@ class ExpertBenchmarkInputs:
         self.route_weights = torch.softmax(torch.arange(top_k, dtype=torch.float32) / 8, -1)
         self.route_weights = self.route_weights.to(torch.bfloat16).float().to(source.device)
         if router_plan is not None:
-            self.route_weights.mul_(router_plan.query.routed_scaling_factor)
+            scaling = getattr(getattr(router_plan, "query", None), "routed_scaling_factor", None)
+            if scaling is None:
+                scaling = getattr(router_plan, "routed_scaling_factor", None)
+            if scaling is not None:
+                self.route_weights.mul_(scaling)
         self.route_inputs = {}
         if integrated_query is not None:
             query = integrated_query

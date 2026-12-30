@@ -288,16 +288,30 @@ def filter_global_to_local_physical(
     """Filter global top-k indices to rank-owned compacted 64-record physical cache slots."""
     rows, width = int(global_indices.shape[0]), int(global_indices.shape[1])
     device = global_indices.device
-    phys = (
-        torch.full((rows, width), -1, dtype=torch.int32, device=device)
-        if out_physical is None
-        else out_physical
-    )
-    counts = (
-        torch.zeros((rows,), dtype=torch.int32, device=device)
-        if out_counts is None
-        else out_counts
-    )
+    if global_indices.is_cuda:
+        # _filter_global_to_local_physical_kernel unconditionally overwrites every element
+        # of OutPhysical (-1 then compacted scatter) and OutCounts; avoid 2 extra fill kernels.
+        phys = (
+            torch.empty((rows, width), dtype=torch.int32, device=device)
+            if out_physical is None
+            else out_physical
+        )
+        counts = (
+            torch.empty((rows,), dtype=torch.int32, device=device)
+            if out_counts is None
+            else out_counts
+        )
+    else:
+        phys = (
+            torch.full((rows, width), -1, dtype=torch.int32, device=device)
+            if out_physical is None
+            else out_physical
+        )
+        counts = (
+            torch.zeros((rows,), dtype=torch.int32, device=device)
+            if out_counts is None
+            else out_counts
+        )
     if rows == 0:
         return phys, counts
 

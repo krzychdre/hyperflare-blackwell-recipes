@@ -100,6 +100,90 @@ def _fake_attend_dual_and_expand(query, cache, selected, lengths, selected_lengt
     pass
 
 
+@torch.library.custom_op("flare::sparse_mla_dcp3_lse_rs", mutates_args=("output", "scratch"))
+def _attend_and_dcp3_lse_rs(
+    query: torch.Tensor,
+    cache: torch.Tensor,
+    selected: torch.Tensor,
+    lengths: torch.Tensor,
+    selected_lengths: torch.Tensor,
+    sink: torch.Tensor | None,
+    output: torch.Tensor,
+    scratch: torch.Tensor,
+    mla_handle: int,
+    lse_rs_handle: int,
+) -> None:
+    from hyperflare_recipes.components.head_exchange import _FUSED_OWNERS
+
+    binding = sparse_mla.bind(
+        plan_from_handle(mla_handle),
+        scratch=scratch,
+        q=query,
+        kv_cache=cache,
+        selected_indices=selected,
+        cache_lengths=lengths,
+        selected_lengths=selected_lengths,
+        attention_sink=sink,
+    )
+    result = sparse_mla.run(binding)
+    partial, lse = result[0], result[1]
+    _FUSED_OWNERS[lse_rs_handle].run_direct(partial, lse, output, sel_len=selected_lengths)
+
+
+@_attend_and_dcp3_lse_rs.register_fake
+def _fake_attend_and_dcp3_lse_rs(
+    query, cache, selected, lengths, selected_lengths, sink, output, scratch, mla_handle, lse_rs_handle
+):
+    pass
+
+
+@torch.library.custom_op("flare::sparse_mla_dual_dcp3_lse_rs", mutates_args=("output", "scratch"))
+def _attend_dual_and_dcp3_lse_rs(
+    query: torch.Tensor,
+    cache: torch.Tensor,
+    selected: torch.Tensor,
+    lengths: torch.Tensor,
+    selected_lengths: torch.Tensor,
+    extra_cache: torch.Tensor,
+    extra_selected: torch.Tensor,
+    extra_selected_lengths: torch.Tensor,
+    sink: torch.Tensor | None,
+    output: torch.Tensor,
+    scratch: torch.Tensor,
+    mla_handle: int,
+    lse_rs_handle: int,
+) -> None:
+    from hyperflare_recipes.components.head_exchange import _FUSED_OWNERS
+
+    binding = sparse_mla.bind(
+        plan_from_handle(mla_handle),
+        scratch=scratch,
+        q=query,
+        kv_cache=cache,
+        selected_indices=selected,
+        cache_lengths=lengths,
+        selected_lengths=selected_lengths,
+        extra_kv_cache=extra_cache,
+        extra_selected_indices=extra_selected,
+        extra_selected_lengths=extra_selected_lengths,
+        attention_sink=sink,
+    )
+    result = sparse_mla.run(binding)
+    partial, lse = result[0], result[1]
+    _FUSED_OWNERS[lse_rs_handle].run_direct(
+        partial, lse, output, sel_len=selected_lengths, swa_len=extra_selected_lengths
+    )
+
+
+@_attend_dual_and_dcp3_lse_rs.register_fake
+def _fake_attend_dual_and_dcp3_lse_rs(
+    query, cache, selected, lengths, selected_lengths,
+    extra_cache, extra_selected, extra_selected_lengths,
+    sink, output, scratch, mla_handle, lse_rs_handle,
+):
+    pass
+
+
 class PreparedLatentCacheWriter:
     """Write GLM_NEXT latent records into fixed paged storage.
 
@@ -335,6 +419,70 @@ class PreparedSparseMLA:
                            self.inputs["attention_sink"], expand_weight, expanded, scratch,
                            self.plan.handle)
         return expanded
+
+    def attend_and_dcp3_lse_rs(
+        self,
+        query,
+        selected,
+        cache_lengths,
+        selected_lengths,
+        lse_combine,
+        *,
+        cache=None,
+        extra_cache=None,
+        extra_selected=None,
+        extra_selected_lengths=None,
+    ):
+        """Attend and immediately LSE-reduce-scatter from scratch without copying partial/LSE or masking."""
+        if self.output is not None or not self.return_lse:
+            raise RuntimeError("attend_and_dcp3_lse_rs requires functional sparse MLA with return_lse=True")
+        if not getattr(lse_combine, "_use_fused", False):
+            raise RuntimeError("attend_and_dcp3_lse_rs requires fused SM-P2P PreparedVariableLseReduceScatter")
+        if not self.has_extra_cache and (
+            extra_cache is not None or extra_selected is not None or extra_selected_lengths is not None
+        ):
+            raise ValueError(
+                "extra_cache, extra_selected, and extra_selected_lengths require caps.has_extra_cache=True"
+            )
+        out_shape, out_stride, out_dtype = lse_combine.output_layout
+        output = torch.empty_strided(out_shape, out_stride, dtype=out_dtype, device=query.device)
+        scratch, = (torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout)
+        resolved_cache = self.inputs["kv_cache"] if cache is None else cache
+        if self.has_extra_cache:
+            if extra_selected is None or extra_selected_lengths is None:
+                raise ValueError(
+                    "dual-bank attend_and_dcp3_lse_rs requires extra_selected and extra_selected_lengths"
+                )
+            resolved_extra_cache = self.inputs["extra_kv_cache"] if extra_cache is None else extra_cache
+            _attend_dual_and_dcp3_lse_rs(
+                query,
+                resolved_cache,
+                selected,
+                cache_lengths,
+                selected_lengths,
+                resolved_extra_cache,
+                extra_selected,
+                extra_selected_lengths,
+                self.inputs["attention_sink"],
+                output,
+                scratch,
+                self.plan.handle,
+                lse_combine._fused_handle,
+            )
+            return output
+        _attend_and_dcp3_lse_rs(
+            query,
+            resolved_cache,
+            selected,
+            cache_lengths,
+            selected_lengths,
+            self.inputs["attention_sink"],
+            output,
+            scratch,
+            self.plan.handle,
+            lse_combine._fused_handle,
+        )
+        return output
 
     def attend_in_scratch(self):
         """Attend without copying out: the output (and LSE) alias arena scratch at fixed addresses.

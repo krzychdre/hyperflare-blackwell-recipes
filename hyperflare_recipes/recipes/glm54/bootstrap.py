@@ -398,15 +398,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def speculative_widths(self) -> tuple[int, ...]:
-        widths = super().speculative_widths
-        if (
-            self.speculative_fixed_width is None
-            and 8 in widths
-            and 6 not in widths
-            and self.speculative_token_capacity >= 6
-        ):
-            return tuple(sorted((*widths, 6)))
-        return widths
+        return super().speculative_widths
 
     @property
     def speculative_shapes(self) -> tuple[tuple[int, int], ...]:
@@ -1109,7 +1101,12 @@ def prepare_rank(
             forward_namespace["round7_sparse_mla_unzeroed"] = True
             forward_namespace["round7_oneshot_round_before_weight"] = True
             forward_namespace["round7_pdl_norms_v1"] = True
+            forward_namespace["round8_decode_squeeze_v1"] = True
+            forward_namespace["round8_split_down_overlap"] = True
+            forward_namespace["round8_fused_router_topk"] = True
             tuning_payload["round7_oneshot_round_before_weight"] = True
+            tuning_payload["round8_fused_router_topk"] = True
+            tuning_payload["round8_split_down_overlap"] = True
             if dcp_degree > 1:
                 tuning_payload["round7_dcp_dedup_max_rows"] = DCP_DEDUP_MAX_ROWS
                 tuning_payload["round7_dcp_dedup_max_unique"] = DCP_KV_GATHER_MAX_UNIQUE
@@ -1123,6 +1120,12 @@ def prepare_rank(
                 "B12X_W4A16_A4_PREFILL_FUSED_SUM",
                 "B12X_W4A16_SMALL_M_SPLITK",
                 "B12X_W4A16_SMALL_M_OCCUPANCY",
+                "B12X_W4A16_SMALL_M_DIRECT",
+                "B12X_NVFP4_SPLIT_DECODE",
+                "B12X_MXFP8_TC_GEMV_PDL",
+                "B12X_NVFP4_TC_GEMV_PDL",
+                "B12X_WARP_HIST_TOPK_PDL",
+                "B12X_SM120_CONSUMER_PDL",
             ):
                 _val = os.environ.get(_flag)
                 if _val is not None:

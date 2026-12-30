@@ -13,6 +13,8 @@ import torch
 from hyperflare_recipes.components.bf16_experts import BF16ExpertScratch, PreparedBF16Experts
 from hyperflare_recipes.components.expert_overlap import (
     SHARED_EXPERT_SCHEDULE_SERIAL,
+    SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE,
+    SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_PRE_ROUTE,
     ConcurrentSharedExpert,
     SharedExpertScheduleTrial,
     bind_shared_expert_schedule,
@@ -33,6 +35,7 @@ from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRou
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
+from .fused_router import PreparedGlm54FusedRouter, supports_glm54_fused_router
 from .sharding import SUPPORTED_WORLD_SIZES, max_local_moe_intermediate_size
 from .weights import BF16ExpertWeights, MoEWeights
 
@@ -175,6 +178,7 @@ class PreparedGlm54Moe:
         combine_output: bool = True,
         world_size: int,
         tune_overlap: bool = True,
+        use_fused_router: bool | None = None,
     ) -> None:
         gate = module.gate
         if (
@@ -223,24 +227,61 @@ class PreparedGlm54Moe:
         gate.weight = torch.nn.Parameter(weights.router, requires_grad=False)
         gate.e_score_correction_bias = weights.correction
 
-        self.router_projection = UnquantizedProjection(
-            source,
-            weights.router,
-            scratch.router_logits,
-            session=session,
-            name=f"{name}.router",
-        )
-        self.routing = PreparedRouter(
-            scratch.router_logits,
-            scratch.router,
-            session=session,
-            name=f"{name}.route_topk",
-            score_func="sigmoid",
-            renormalize=True,
-            routed_scaling_factor=ROUTED_SCALING_FACTOR,
-            correction_bias=weights.correction,
-            num_valid_tokens=num_valid_tokens,
-        )
+        self._tokens = int(source.shape[0])
+        self._device = source.device
+        self._is_bf16_experts = isinstance(weights.experts, BF16ExpertWeights)
+        if use_fused_router is None:
+            resolved_fused_router = (
+                not self._is_bf16_experts
+                and not prefill
+                and supports_glm54_fused_router(
+                    self._device,
+                    self._tokens,
+                    HIDDEN_SIZE,
+                    NUM_EXPERTS,
+                    TOP_K,
+                    weight_dtype=weights.router.dtype,
+                    bias_dtype=None if weights.correction is None else weights.correction.dtype,
+                )
+            )
+        else:
+            resolved_fused_router = bool(use_fused_router)
+        self._use_fused_router = resolved_fused_router
+
+        if self._use_fused_router:
+            self.router_projection = None
+            self.routing = None
+            self.fused_router: PreparedGlm54FusedRouter | None = PreparedGlm54FusedRouter(
+                source,
+                weights.router,
+                scratch.router_logits,
+                scratch.router,
+                session=session,
+                name=f"{name}.fused_router",
+                routed_scaling_factor=ROUTED_SCALING_FACTOR,
+                correction_bias=weights.correction,
+                num_valid_tokens=num_valid_tokens,
+            )
+        else:
+            self.fused_router = None
+            self.router_projection = UnquantizedProjection(
+                source,
+                weights.router,
+                scratch.router_logits,
+                session=session,
+                name=f"{name}.router",
+            )
+            self.routing = PreparedRouter(
+                scratch.router_logits,
+                scratch.router,
+                session=session,
+                name=f"{name}.route_topk",
+                score_func="sigmoid",
+                renormalize=True,
+                routed_scaling_factor=ROUTED_SCALING_FACTOR,
+                correction_bias=weights.correction,
+                num_valid_tokens=num_valid_tokens,
+            )
         self.shared = PreparedMLP(
             source,
             weights.shared,
@@ -253,19 +294,17 @@ class PreparedGlm54Moe:
             activation_mode=_shared_activation_mode(weights.shared),
         )
 
-        self._tokens = int(source.shape[0])
-        self._device = source.device
         self._has_num_valid_tokens = num_valid_tokens is not None
         self._prefill = bool(prefill)
         self._trial_combine_output = bool(combine_output)
         self._sh_intermediate = shared_inter
+        self._split_down_enabled = bool(not prefill and self._tokens <= 256)
         self._schedule_handle = None
         self._schedule_base_sig = None
         self._overlap_owner = None
         self.concurrent_shared = None
         self.shared_expert_schedule = SHARED_EXPERT_SCHEDULE_SERIAL
 
-        self._is_bf16_experts = isinstance(weights.experts, BF16ExpertWeights)
         self._default_valid_tokens: torch.Tensor | None = None
         self._bf16_routes: torch.Tensor | None = None
         if self._is_bf16_experts:
@@ -303,6 +342,9 @@ class PreparedGlm54Moe:
             return
 
         use_a4_prefill = bool(prefill and weights.experts_a4_prefill)
+        router_plan_arg = (
+            self.fused_router.scaling_plan if self.fused_router is not None else self.routing.plan
+        )
         # Two-term residual FP4 activation quantization keeps A4 prefill accuracy
         # close to W4A16 across all routed layers.
         self.experts = PreparedRoutedExperts(
@@ -314,7 +356,7 @@ class PreparedGlm54Moe:
             session=session,
             name=f"{name}.experts",
             workspace=workspace,
-            router_plan=self.routing.plan,
+            router_plan=router_plan_arg,
             a4_prefill=use_a4_prefill,
             a4_prefill_terms=2 if use_a4_prefill else None,
             reserve_sms=reserve_sms,
@@ -329,9 +371,13 @@ class PreparedGlm54Moe:
                 overlap=True,
                 defer_launch=self._tokens == 1,
             )
+            router_parallel_plan = (
+                self.fused_router.plan if self.fused_router is not None else self.routing.plan
+            )
+            parallel_plans = tuple(p for p in (router_parallel_plan, self.experts.plan) if p is not None)
             self._overlap_owner = ConcurrentSharedExpert(
                 self.shared,
-                parallel_plans=(self.routing.plan, self.experts.plan),
+                parallel_plans=parallel_plans,
                 session=session,
                 workspace=workspace,
                 defer_launch=self._tokens == 1,
@@ -351,6 +397,7 @@ class PreparedGlm54Moe:
                     "a4_prefill": bool(use_a4_prefill),
                     "reserve_sms": int(reserve_sms),
                     "has_num_valid_tokens": num_valid_tokens is not None,
+                    "fused_router": bool(self._use_fused_router),
                     "offloaded": False,
                     "shared_supports_residual": bool(getattr(self.shared, "supports_residual", False)),
                     "swiglu_limit": None,
@@ -381,6 +428,7 @@ class PreparedGlm54Moe:
             routed_signature=sig,
             rows=self._tokens,
             device=self._device,
+            split_down=self._split_down_enabled,
         )
 
     def set_schedule_combine_output(self, session, *, combine_output: bool) -> None:
@@ -394,8 +442,12 @@ class PreparedGlm54Moe:
             )
 
     def functional(self, *, session) -> PreparedGlm54Moe:
-        self.router_projection.functional(session=session)
-        self.routing.functional(session=session)
+        if self.fused_router is not None:
+            self.fused_router.functional(session=session)
+        else:
+            assert self.router_projection is not None and self.routing is not None
+            self.router_projection.functional(session=session)
+            self.routing.functional(session=session)
         self.shared.functional(session=session)
         self.experts.functional(session=session)
         if self._overlap_owner is not None:
@@ -418,13 +470,44 @@ class PreparedGlm54Moe:
         if self.scratch is not None:
             if source is not self.source:
                 self.source.copy_(source)
-            logits = self.router_projection(self.source)
-            pending = (
-                None
-                if self.concurrent_shared is None
-                else self.concurrent_shared.start(self.source, anchors=(logits,))
-            )
-            self.routing(logits)
+            if self.fused_router is not None:
+                if (
+                    self.concurrent_shared is not None
+                    and self.shared_expert_schedule == SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_PRE_ROUTE
+                ):
+                    pending = self.concurrent_shared.start(self.source, anchors=(self.source,))
+                    routes = (
+                        self.fused_router(self.source)
+                        if num_valid_tokens is None
+                        else self.fused_router(self.source, num_valid_tokens=num_valid_tokens)
+                    )
+                else:
+                    routes = (
+                        self.fused_router(self.source)
+                        if num_valid_tokens is None
+                        else self.fused_router(self.source, num_valid_tokens=num_valid_tokens)
+                    )
+                    pending = (
+                        None
+                        if self.concurrent_shared is None
+                        else self.concurrent_shared.start(self.source, anchors=(routes.ids, routes.weights))
+                    )
+            else:
+                assert self.router_projection is not None and self.routing is not None
+                logits = self.router_projection(self.source)
+                if (
+                    self.concurrent_shared is not None
+                    and self.shared_expert_schedule == SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE
+                ):
+                    routes = self.routing(logits)
+                    pending = self.concurrent_shared.start(self.source, anchors=(routes.ids, routes.weights))
+                else:
+                    pending = (
+                        None
+                        if self.concurrent_shared is None
+                        else self.concurrent_shared.start(self.source, anchors=(logits,))
+                    )
+                    self.routing(logits)
             if self._is_bf16_experts:
                 raw_routes = self.experts()
                 routed = (
@@ -448,17 +531,52 @@ class PreparedGlm54Moe:
             torch.add(routed, shared, out=self.scratch.output)
             return self.scratch.output
 
-        logits = self.router_projection(source)
-        pending = (
-            None
-            if self.concurrent_shared is None
-            else self.concurrent_shared.start(source, anchors=(logits,))
-        )
-        routes = (
-            self.routing(logits)
-            if num_valid_tokens is None
-            else self.routing(logits, num_valid_tokens=num_valid_tokens)
-        )
+        if self.fused_router is not None:
+            if (
+                self.concurrent_shared is not None
+                and self.shared_expert_schedule == SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_PRE_ROUTE
+            ):
+                pending = self.concurrent_shared.start(source, anchors=(source,))
+                routes = (
+                    self.fused_router(source)
+                    if num_valid_tokens is None
+                    else self.fused_router(source, num_valid_tokens=num_valid_tokens)
+                )
+            else:
+                routes = (
+                    self.fused_router(source)
+                    if num_valid_tokens is None
+                    else self.fused_router(source, num_valid_tokens=num_valid_tokens)
+                )
+                pending = (
+                    None
+                    if self.concurrent_shared is None
+                    else self.concurrent_shared.start(source, anchors=(routes.ids, routes.weights))
+                )
+        else:
+            assert self.router_projection is not None and self.routing is not None
+            logits = self.router_projection(source)
+            if (
+                self.concurrent_shared is not None
+                and self.shared_expert_schedule == SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE
+            ):
+                routes = (
+                    self.routing(logits)
+                    if num_valid_tokens is None
+                    else self.routing(logits, num_valid_tokens=num_valid_tokens)
+                )
+                pending = self.concurrent_shared.start(source, anchors=(routes.ids, routes.weights))
+            else:
+                pending = (
+                    None
+                    if self.concurrent_shared is None
+                    else self.concurrent_shared.start(source, anchors=(logits,))
+                )
+                routes = (
+                    self.routing(logits)
+                    if num_valid_tokens is None
+                    else self.routing(logits, num_valid_tokens=num_valid_tokens)
+                )
         if self._is_bf16_experts:
             valid = self._default_valid_tokens if num_valid_tokens is None else num_valid_tokens
             raw_routes = self.experts.run(source, routes.ids, routes.weights, valid)
@@ -497,17 +615,46 @@ class PreparedGlm54Moe:
                 raise ValueError(
                     f"cannot run overlapped shared-expert schedule {schedule!r} without an active overlap owner"
                 )
-        logits = self.router_projection(source)
-        pending = (
-            None
-            if overlap is None
-            else overlap.start(source, anchors=(logits,), launch_order=launch_order)
-        )
-        routes = (
-            self.routing(logits)
-            if num_valid_tokens is None
-            else self.routing(logits, num_valid_tokens=num_valid_tokens)
-        )
+        if self.fused_router is not None:
+            if overlap is not None and schedule == SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_PRE_ROUTE:
+                pending = overlap.start(source, anchors=(source,), launch_order=launch_order)
+                routes = (
+                    self.fused_router(source)
+                    if num_valid_tokens is None
+                    else self.fused_router(source, num_valid_tokens=num_valid_tokens)
+                )
+            else:
+                routes = (
+                    self.fused_router(source)
+                    if num_valid_tokens is None
+                    else self.fused_router(source, num_valid_tokens=num_valid_tokens)
+                )
+                pending = (
+                    None
+                    if overlap is None
+                    else overlap.start(source, anchors=(routes.ids, routes.weights), launch_order=launch_order)
+                )
+        else:
+            assert self.router_projection is not None and self.routing is not None
+            logits = self.router_projection(source)
+            if overlap is not None and schedule == SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE:
+                routes = (
+                    self.routing(logits)
+                    if num_valid_tokens is None
+                    else self.routing(logits, num_valid_tokens=num_valid_tokens)
+                )
+                pending = overlap.start(source, anchors=(routes.ids, routes.weights), launch_order=launch_order)
+            else:
+                pending = (
+                    None
+                    if overlap is None
+                    else overlap.start(source, anchors=(logits,), launch_order=launch_order)
+                )
+                routes = (
+                    self.routing(logits)
+                    if num_valid_tokens is None
+                    else self.routing(logits, num_valid_tokens=num_valid_tokens)
+                )
         if self._is_bf16_experts:
             valid = self._default_valid_tokens if num_valid_tokens is None else num_valid_tokens
             raw_routes = self.experts.run(source, routes.ids, routes.weights, valid)
@@ -526,6 +673,14 @@ class PreparedGlm54Moe:
         return torch.add(routed, shared)
 
     def _schedule_plans(self) -> tuple[tuple[str, object], ...]:
+        if self.fused_router is not None:
+            return collect_shared_expert_schedule_plans(
+                router_projection=None,
+                router_role="fused_router",
+                router=self.fused_router,
+                experts=self.experts,
+                shared=self.shared,
+            )
         return collect_shared_expert_schedule_plans(
             router_projection=self.router_projection,
             router_role="routing",

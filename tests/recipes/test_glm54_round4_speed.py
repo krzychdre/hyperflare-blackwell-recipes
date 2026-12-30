@@ -132,7 +132,7 @@ def test_prefill_capacities_and_speculative_widths_round4():
             speculation=SpeculationParameters(draft_tokens=7, max_draft_tokens=7, token_capacity=128),
         ),
     )
-    assert mock_cfg.speculative_widths == (1, 2, 4, 6, 8)
+    assert mock_cfg.speculative_widths == (1, 2, 3, 4, 5, 6, 8)
 
 
 def test_shared_ring_layer_offsets_validation():

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -292,6 +292,20 @@ class _Glm54DraftQuantizationParameters(DraftQuantizationParameters):
 
 
 @dataclass(frozen=True)
+class _Glm54SpeculationParameters(SpeculationParameters):
+    """Adaptive verification width catalog for GLM-5.4, including W=3, W=5, and W=6."""
+
+    @property
+    def widths(self) -> tuple[int, ...]:
+        base = super().widths
+        if not self.adaptive or self.packed_verification:
+            return base
+        max_width = self.draft_tokens + 1
+        extra = tuple(w for w in (3, 5, 6) if w < max_width and w not in base)
+        return tuple(sorted((*base, *extra))) if extra else base
+
+
+@dataclass(frozen=True)
 class Glm54Parameters(RecipeParameters):
     """Preparation parameters for GLM-5.4 (`GlmLoopForConditionalGeneration`)."""
 
@@ -404,6 +418,14 @@ class Glm54Parameters(RecipeParameters):
     )
 
     def __post_init__(self):
+        if type(self.speculation) is SpeculationParameters:
+            object.__setattr__(
+                self,
+                "speculation",
+                _Glm54SpeculationParameters(
+                    **{f.name: getattr(self.speculation, f.name) for f in fields(SpeculationParameters)}
+                ),
+            )
         if type(self.compress_expert_scales) is not bool:
             raise TypeError("compress_expert_scales must be a boolean")
         if self.draft_expert_quantization not in (None, "nvfp4_w4a16", "bf16"):
@@ -815,7 +837,7 @@ RECIPE = Recipe(
         max_concurrency=32,
         max_concurrency_limit=64,
         prefill_chunk=4096,
-        speculation=SpeculationParameters(draft_tokens=5, max_draft_tokens=7, token_capacity=128),
+        speculation=_Glm54SpeculationParameters(draft_tokens=5, max_draft_tokens=7, token_capacity=128),
         vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
     ),

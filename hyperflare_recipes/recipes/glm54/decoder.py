@@ -473,6 +473,9 @@ class PreparedGlm54DecoderLayer:
         return_dedup: bool = False,
         pending_delta: torch.Tensor | None = None,
         defer_mlp_add: bool = False,
+        dcp_visible: torch.Tensor | None = None,
+        indexer_page_table: torch.Tensor | None = None,
+        eff_swa_lengths: torch.Tensor | None = None,
     ):
         return self.forward(
             hidden,
@@ -496,6 +499,9 @@ class PreparedGlm54DecoderLayer:
             return_dedup=return_dedup,
             pending_delta=pending_delta,
             defer_mlp_add=defer_mlp_add,
+            dcp_visible=dcp_visible,
+            indexer_page_table=indexer_page_table,
+            eff_swa_lengths=eff_swa_lengths,
         )
 
     def forward(
@@ -522,6 +528,9 @@ class PreparedGlm54DecoderLayer:
         return_dedup: bool = False,
         pending_delta: torch.Tensor | None = None,
         defer_mlp_add: bool = False,
+        dcp_visible: torch.Tensor | None = None,
+        indexer_page_table: torch.Tensor | None = None,
+        eff_swa_lengths: torch.Tensor | None = None,
     ):
         """Run one pre-norm attention + MLP residual step and return ``(hidden, topk, selected_lengths)``."""
         if self._functional:
@@ -549,6 +558,9 @@ class PreparedGlm54DecoderLayer:
                 prev_dedup=prev_dedup,
                 extra_deps=extra_deps,
                 return_dedup=return_dedup,
+                dcp_visible=dcp_visible,
+                indexer_page_table=indexer_page_table,
+                eff_swa_lengths=eff_swa_lengths,
             )
             if return_dedup:
                 attn_partial, topk_indices, selected_lengths, dedup_bundle = attn_res

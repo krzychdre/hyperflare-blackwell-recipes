@@ -48,7 +48,7 @@ from .indexer import (
     PreparedGlm54Indexer,
 )
 from .model import DEFAULT_MROPE_SECTION, DEFAULT_TEXT_ROPE_THETA
-from .norms import glm54_fused_qkv_rms_norm, glm54_rms_norm, warmup_glm54_norms
+from .norms import glm54_fused_qkv_rms_norm, glm54_mrope_k, glm54_mrope_qk, glm54_rms_norm, warmup_glm54_norms
 from .state import MLAState
 
 HIDDEN_SIZE = 6144
@@ -712,7 +712,7 @@ class PreparedGlm54MLA:
         self.query_absorption = BatchedUnquantizedProjection(
             scratch.query.reshape(-1)[: heads * rows * QK_NOPE_HEAD_DIM].view(heads, rows, QK_NOPE_HEAD_DIM),
             self.absorb_weights,
-            scratch.attended.transpose(0, 1),
+            scratch.absorbed_query[:, :, :KV_LORA_RANK].transpose(0, 1),
             major="n",
             session=session,
             name=f"{name}.absorb_query",
@@ -873,7 +873,8 @@ class PreparedGlm54MLA:
                 coordinator=dcp.coordinator,
                 name=f"{name}.dcp_lse",
                 staging=(lse_send_buf, lse_rec_buf),
-
+                has_key_counts=True,
+                has_swa_counts=dual_bank,
             )
 
         self.attention, self.swa_slot_builder = self._init_attention(
@@ -1160,6 +1161,16 @@ class PreparedGlm54MLA:
             session=session,
             name=f"{name}.cache_write",
         )
+        if view.dcp_lse_combine is not None and getattr(view.dcp_lse_combine, "_use_fused", False):
+            if session is not None:
+                register_finalizer(
+                    session,
+                    lambda c=view.dcp_lse_combine: c.warmup_fused_variant(
+                        has_key_counts=True, has_swa_counts=True
+                    ),
+                )
+            else:
+                view.dcp_lse_combine.warmup_fused_variant(has_key_counts=True, has_swa_counts=True)
         view.attention, view.swa_slot_builder = view._init_attention(
             scratch=cycle1_scratch,
             state=self.state,
@@ -1256,14 +1267,12 @@ class PreparedGlm54MLA:
                 self.kv_a_layernorm_weight,
                 self.kv_a_eps,
             )
-            k_pe = torch.zeros((rows, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=source.device)
-            run_mrope(
-                self.mrope_plan,
+            k_pe = glm54_mrope_k(
                 projected[:, Q_LORA_RANK + KV_LORA_RANK :],
-                None,
                 pos_ids,
                 self.inv_freq,
-                q_out=k_pe,
+                mrope_section=self.mrope_section,
+                position_axes=self.position_axes,
             )
             self.writer(latent, k_pe, slots)
             if self.indexer is not None:
@@ -1343,6 +1352,9 @@ class PreparedGlm54MLA:
         prev_dedup: DCPDedupBundle | None = None,
         extra_deps: tuple[torch.Tensor, ...] = (),
         return_dedup: bool = False,
+        dcp_visible: torch.Tensor | None = None,
+        indexer_page_table: torch.Tensor | None = None,
+        eff_swa_lengths: torch.Tensor | None = None,
     ):
         return self.forward(
             source,
@@ -1363,6 +1375,9 @@ class PreparedGlm54MLA:
             prev_dedup=prev_dedup,
             extra_deps=extra_deps,
             return_dedup=return_dedup,
+            dcp_visible=dcp_visible,
+            indexer_page_table=indexer_page_table,
+            eff_swa_lengths=eff_swa_lengths,
         )
 
     def forward(
@@ -1386,6 +1401,9 @@ class PreparedGlm54MLA:
         prev_dedup: DCPDedupBundle | None = None,
         extra_deps: tuple[torch.Tensor, ...] = (),
         return_dedup: bool = False,
+        dcp_visible: torch.Tensor | None = None,
+        indexer_page_table: torch.Tensor | None = None,
+        eff_swa_lengths: torch.Tensor | None = None,
     ):
         if self.cache_only:
             raise RuntimeError("cache_only PreparedGlm54MLA only supports absorb()")
@@ -1430,24 +1448,25 @@ class PreparedGlm54MLA:
                 self.kv_a_eps,
             )
             query = self.projections["q_b_proj"](query_residual).view(rows, self.heads, QK_HEAD_DIM)
-            # Contiguous [heads, rows, 192] avoids cuBLAS 13.2 strided-BMM segment-end overread on SM120.
-            q_absorbed_nope = self.query_absorption(
-                query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous()
-            ).transpose(0, 1)
-            # Zero rotary destinations so inactive rows (negative positions) remain finite
-            # and custom-op outputs remain whole contiguous tensors under torch.compile.
-            q_rope = torch.zeros((rows, self.heads, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=device)
-            k_pe = torch.zeros((rows, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=device)
-            run_mrope(
-                self.mrope_plan,
+            # Direct-write absorbed_query: BMM populates [:, :, :512], fused PDL MRoPE populates [:, :, 512:576] + k_pe.
+            # Contiguous [heads, rows, 192] input avoids cuBLAS 13.2 strided-BMM segment-end overread on SM120.
+            absorbed_query = torch.empty((rows, self.heads, ABSORBED_HEAD_DIM), dtype=torch.bfloat16, device=device)
+            self.query_absorption(
+                query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous(),
+                output=absorbed_query[:, :, :KV_LORA_RANK].transpose(0, 1),
+            )
+            k_pe = torch.empty((rows, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=device)
+            glm54_mrope_qk(
                 query[:, :, QK_NOPE_HEAD_DIM:],
                 projected[:, Q_LORA_RANK + KV_LORA_RANK :],
                 pos_ids,
                 self.inv_freq,
-                q_out=q_rope,
-                k_out=k_pe,
+                absorbed_query,
+                k_pe,
+                q_col_offset=KV_LORA_RANK,
+                mrope_section=self.mrope_section,
+                position_axes=self.position_axes,
             )
-            absorbed_query = torch.cat((q_absorbed_nope, q_rope), dim=-1)
 
             resolved_extra_cache = self.extra_cache if extra_cache is None else extra_cache
             if self.dual_bank:
@@ -1579,6 +1598,8 @@ class PreparedGlm54MLA:
                         linear_page_table=(
                             None if (self.dcp is None or tp6_dcp) else self.dcp.identity_page_table
                         ),
+                        dcp_visible=dcp_visible,
+                        page_table_override=indexer_page_table,
                     )
                     swa_indices = swa_lengths = None
                 else:
@@ -1589,11 +1610,14 @@ class PreparedGlm54MLA:
                     topk_indices, selected_lengths = prev_topk_indices, prev_selected_lengths
                     swa_indices = swa_lengths = None
 
-                visible = (
-                    self.dcp.shards.local_tokens(metadata.positions + 1)
-                    if (tp6_dcp and not self._dcp_recon_prefill)
-                    else (metadata.positions + 1).clamp_min(0).to(torch.int32)
-                )
+                if tp6_dcp and not self._dcp_recon_prefill:
+                    visible = (
+                        dcp_visible
+                        if dcp_visible is not None
+                        else self.dcp.shards.local_tokens(metadata.positions + 1)
+                    )
+                else:
+                    visible = (metadata.positions + 1).clamp_min(0).to(torch.int32)
                 dedup_bundle: DCPDedupBundle | None = None
                 attn_topk_indices = topk_indices
                 if self._dcp_dedup_prefill:
@@ -1665,6 +1689,7 @@ class PreparedGlm54MLA:
                         resolved_extra_cache=resolved_extra_cache,
                         swa_indices=swa_indices,
                         swa_lengths=swa_lengths,
+                        eff_swa_lengths_override=eff_swa_lengths,
                     )
                     expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1)
                 elif self.attention.output is None and not self.attention.return_lse:
@@ -1750,7 +1775,8 @@ class PreparedGlm54MLA:
         q_abs_nope = self.query_absorption(
             s.query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous()
         ).transpose(0, 1)
-        s.absorbed_query[:, :, :KV_LORA_RANK].copy_(q_abs_nope)
+        if q_abs_nope.data_ptr() != s.absorbed_query[:, :, :KV_LORA_RANK].data_ptr():
+            s.absorbed_query[:, :, :KV_LORA_RANK].copy_(q_abs_nope)
         s.absorbed_query[:, :, KV_LORA_RANK:].zero_()
         s.k_pe.zero_()
         run_mrope(
@@ -1856,16 +1882,23 @@ class PreparedGlm54MLA:
         resolved_extra_cache: torch.Tensor | None,
         swa_indices: torch.Tensor | None,
         swa_lengths: torch.Tensor | None,
+        eff_swa_lengths_override: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert self.dcp is not None
         assert self.dcp_q_gather is not None and self.dcp_lse_combine is not None
         assert self.attention is not None
         rows = int(absorbed_query.shape[0])
         step = self.dcp_slice_rows
-        eff_swa_lengths = (
-            torch.where(self.dcp.shards.owner == 0, swa_lengths, 0)
-            if self.dual_bank and swa_lengths is not None
-            else swa_lengths
+        if eff_swa_lengths_override is not None:
+            eff_swa_lengths = eff_swa_lengths_override
+        elif self.dual_bank and swa_lengths is not None:
+            eff_swa_lengths = (
+                swa_lengths if int(self.dcp.shards.rank) == 0 else torch.zeros_like(swa_lengths)
+            )
+        else:
+            eff_swa_lengths = swa_lengths
+        use_fused_attend_rs = bool(
+            getattr(self.dcp_lse_combine, "_use_fused", False) and self.attention.output is None
         )
         chunks: list[torch.Tensor] = []
         for start in range(0, rows, step):
@@ -1900,30 +1933,53 @@ class PreparedGlm54MLA:
                         dim=0,
                     )
             q_32 = self.dcp_q_gather(q_chunk)
-            if self.dual_bank:
-                partial_32, lse_32 = self.attention(
-                    q_32,
-                    idx_chunk,
-                    vis_chunk,
-                    sel_chunk,
-                    cache=self.cache,
-                    extra_cache=resolved_extra_cache,
-                    extra_selected=swa_i_chunk,
-                    extra_selected_lengths=swa_l_chunk,
-                )
-                assert swa_l_chunk is not None
-                has_keys = (sel_chunk + swa_l_chunk) > 0
+            if use_fused_attend_rs:
+                if self.dual_bank:
+                    combined = self.attention.attend_and_dcp3_lse_rs(
+                        q_32,
+                        idx_chunk,
+                        vis_chunk,
+                        sel_chunk,
+                        self.dcp_lse_combine,
+                        cache=self.cache,
+                        extra_cache=resolved_extra_cache,
+                        extra_selected=swa_i_chunk,
+                        extra_selected_lengths=swa_l_chunk,
+                    )
+                else:
+                    combined = self.attention.attend_and_dcp3_lse_rs(
+                        q_32,
+                        idx_chunk,
+                        vis_chunk,
+                        sel_chunk,
+                        self.dcp_lse_combine,
+                        cache=self.cache,
+                    )
             else:
-                partial_32, lse_32 = self.attention(
-                    q_32,
-                    idx_chunk,
-                    vis_chunk,
-                    sel_chunk,
-                    cache=self.cache,
-                )
-                has_keys = sel_chunk > 0
-            lse_32 = torch.where(has_keys[:, None], lse_32, -float("inf"))
-            combined = self.dcp_lse_combine(partial_32, lse_32)
+                if self.dual_bank:
+                    partial_32, lse_32 = self.attention(
+                        q_32,
+                        idx_chunk,
+                        vis_chunk,
+                        sel_chunk,
+                        cache=self.cache,
+                        extra_cache=resolved_extra_cache,
+                        extra_selected=swa_i_chunk,
+                        extra_selected_lengths=swa_l_chunk,
+                    )
+                    assert swa_l_chunk is not None
+                    has_keys = (sel_chunk + swa_l_chunk) > 0
+                else:
+                    partial_32, lse_32 = self.attention(
+                        q_32,
+                        idx_chunk,
+                        vis_chunk,
+                        sel_chunk,
+                        cache=self.cache,
+                    )
+                    has_keys = sel_chunk > 0
+                lse_32 = torch.where(has_keys[:, None], lse_32, -float("inf"))
+                combined = self.dcp_lse_combine(partial_32, lse_32)
             chunks.append(combined if count == step else combined[:count])
         return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
 

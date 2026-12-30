@@ -533,7 +533,7 @@ class PreparedVariableHeadGather:
         self._functional = False
 
         self.runtime = runtime
-        self._fused_launchers: dict[tuple[bool, bool], object] = {}
+        self._fused_launcher = None
         from hyperflare_recipes.components.collectives import _sm_p2p_all_gather
 
         self._use_fused = bool(

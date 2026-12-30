@@ -291,6 +291,8 @@ def test_fused_router_descending_id_tie_breaking_and_device_support() -> None:
     assert tk_ids[0].tolist() == [15, 14, 13, 12]
     torch.testing.assert_close(tk_weights[0], torch.full((top_k,), 2.5 / top_k))
     assert not supports_glm54_fused_router(torch.device("cpu"), 4, 6144, 256, 8)
+    assert not supports_glm54_fused_router(torch.device("cuda", 0), 16, 6144, 256, 8)
+    assert not supports_glm54_fused_router(torch.device("cuda", 0), 32, 6144, 256, 8)
 
 
 def test_filter_global_to_local_physical_cpu_exactness() -> None:

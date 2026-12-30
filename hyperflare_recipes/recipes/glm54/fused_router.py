@@ -25,6 +25,10 @@ from ignition.preparation.tuning import declare, register_finalizer
 
 _FUSED_ROUTER_HANDLES = count(1)
 _FUSED_ROUTER_OWNERS: dict[int, PreparedGlm54FusedRouter] = {}
+# Hardware-calibrated on RTX PRO 6000 Blackwell (H=6144, E=256, K=8, 103L cold L2):
+# FusedRouterTopK beats or matches unfused UnquantizedProjection+PreparedRouter for T<=8
+# (T=4 -0.054 ms, T=5 -0.216 ms), while regressing at T=16 (+0.197 ms) and T=32 (+0.180 ms).
+GLM54_FUSED_ROUTER_MAX_ROWS: int = 8
 
 
 def supports_glm54_fused_router(
@@ -38,6 +42,8 @@ def supports_glm54_fused_router(
     bias_dtype: torch.dtype | None = torch.float32,
 ) -> bool:
     """Return True when SM120 single-launch fused Router GEMV + Sigmoid Top-K applies."""
+    if int(tokens) <= 0 or int(tokens) > GLM54_FUSED_ROUTER_MAX_ROWS:
+        return False
     if weight_dtype != torch.bfloat16:
         return False
     if bias_dtype is not None and bias_dtype not in (torch.float32, torch.bfloat16):
@@ -140,7 +146,7 @@ def _glm54_fused_router_topk_op(
             routed_scaling_factor=routed_scaling_factor,
         )
         return
-    prepared = plan_from_handle(plan_handle).prepared
+    prepared = plan_from_handle(plan_handle).prepared.state
     prepared.run(
         x,
         weight,
@@ -299,7 +305,7 @@ class PreparedGlm54FusedRouter:
 
             def _finalize() -> None:
                 if self.plan is not None and self.plan.prepared is not None:
-                    p_shape = self.plan.prepared.partials_shape
+                    p_shape = self.plan.prepared.state.partials_shape
                     self._partials_shape = p_shape if p_shape != (0,) else (4,)
                     if not self._functional:
                         self._bound_partials = torch.empty(
@@ -373,6 +379,7 @@ class PreparedGlm54FusedRouter:
 
 
 __all__ = [
+    "GLM54_FUSED_ROUTER_MAX_ROWS",
     "PreparedGlm54FusedRouter",
     "supports_glm54_fused_router",
 ]

@@ -214,8 +214,10 @@ def _glm54_mrope_qk_kernel(
         pos_h = tl.load(Pos + pos_axis_stride + tok * pos_tok_stride).to(tl.int64)
         pos_w = tl.load(Pos + 2 * pos_axis_stride + tok * pos_tok_stride).to(tl.int64)
         inactive = (pos_t < 0) | (pos_h < 0) | (pos_w < 0)
-        pair_shift = 2 * (p & 15)
-        axis = tl.where(p < 16, (AXES_MASK_LO >> pair_shift) & 3, (AXES_MASK_HI >> pair_shift) & 3)
+        pair_shift = (2 * (p & 15)).to(tl.int64)
+        lo_i64 = tl.full((), AXES_MASK_LO, tl.int64)
+        hi_i64 = tl.full((), AXES_MASK_HI, tl.int64)
+        axis = tl.where(p < 16, (lo_i64 >> pair_shift) & 3, (hi_i64 >> pair_shift) & 3).to(tl.int32)
         pos = tl.where(
             axis == 0,
             pos_t.to(tl.float32),

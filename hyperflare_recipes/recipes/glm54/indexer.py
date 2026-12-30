@@ -728,7 +728,7 @@ class PreparedGlm54Indexer:
         return expanded.reshape(table.shape[0], self.index_blocks)
 
     def _build_page_table(self, metadata: IndexMetadata, rows: int) -> torch.Tensor:
-        if self.mode == "prefill" or int(metadata.block_table.shape[0]) == 1:
+        if self.mode == "prefill":
             base = self._expand_block_table(metadata.block_table[:1])
             return base.expand(rows, -1)
         gathered = metadata.block_table[metadata.requests.long()]

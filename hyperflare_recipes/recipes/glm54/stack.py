@@ -35,8 +35,8 @@ from .contract import INDEX_RECORD_BYTES, LATENT_RECORD_BYTES, LOOP_SWA_WINDOW, 
 from .dcp import build_dcp_chunk_swa_slots_op, build_dcp_swa_indices
 from .dcp_tp6 import DCPDedupBundle, DCP_DEDUP_MAX_ROWS, _compute_sp_bounds
 from .decoder import DEFAULT_DENSE_INTERMEDIATE_SIZE, LayerScratch, PreparedGlm54DecoderLayer
-from .indexer import IndexMetadata, _validate_active_width, compute_active_width
-from .mla import HIDDEN_SIZE, NUM_HEADS, QK_ROPE_HEAD_DIM, MLAScratch, _projection_activation_mode
+from .indexer import INDEX_TOPK, IndexMetadata, _validate_active_width, compute_active_width
+from .mla import HIDDEN_SIZE, NUM_HEADS, QK_ROPE_HEAD_DIM, DCPTailPad, MLAScratch, _projection_activation_mode
 from .model import Glm54Config, Glm54TextConfig
 from .moe import MoeScratch
 from .norms import glm54_add_rms_norm, glm54_rms_norm
@@ -1740,6 +1740,9 @@ class PreparedGlm54Stack:
         recon_end_sp: torch.Tensor | None = None,
         first_cycle_dedup: list[DCPDedupBundle | None] | None = None,
         dcp_visible: torch.Tensor | None = None,
+        zero_sp: torch.Tensor | None = None,
+        end_sp_override: torch.Tensor | None = None,
+        dcp_tail_pad: DCPTailPad | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if not self._functional:
             raise RuntimeError(
@@ -1853,6 +1856,9 @@ class PreparedGlm54Stack:
                     defer_mlp_add=True,
                     dcp_visible=dcp_visible,
                     eff_swa_lengths=hoisted_eff_swa_lengths,
+                    zero_sp=zero_sp,
+                    end_sp_override=end_sp_override,
+                    dcp_tail_pad=dcp_tail_pad,
                 )
             if pending_c1_delta is not None:
                 hidden = hidden + pending_c1_delta
@@ -1903,6 +1909,9 @@ class PreparedGlm54Stack:
                 prev_dedup=None if first_cycle_dedup is None else first_cycle_dedup[offset],
                 dcp_visible=dcp_visible,
                 eff_swa_lengths=hoisted_eff_swa_lengths,
+                zero_sp=zero_sp,
+                end_sp_override=end_sp_override,
+                dcp_tail_pad=dcp_tail_pad,
             )
             if recorded_slab is not None:
                 flat = chunk_swa_cache.view(-1, LATENT_RECORD_BYTES)
@@ -1949,6 +1958,8 @@ class PreparedGlm54Stack:
         chunk_swa_caches: tuple[torch.Tensor, torch.Tensor] | None = None,
         chunk_end_sp: torch.Tensor | None = None,
         end_sp_a: torch.Tensor | None = None,
+        end_sp_b: torch.Tensor | None = None,
+        zero_sp: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -2016,10 +2027,13 @@ class PreparedGlm54Stack:
                 end_sp_override=(
                     chunk_end_sp
                     if (use_cycle1 and self._dcp_recon_prefill and not self._dcp_dedup_prefill)
+                    else end_sp_a
+                    if self._dcp_dedup_prefill
                     else None
                 ),
                 prev_dedup=in_dedup_a,
                 return_dedup=self._dcp_dedup_prefill,
+                zero_sp=zero_sp,
             )
             if self._dcp_dedup_prefill:
                 attn_part_a, out_topk_a, out_len_a, out_dedup_a = attn_res_a
@@ -2052,10 +2066,12 @@ class PreparedGlm54Stack:
                 extra_cache=extra_cache,
                 extra_slots=None if swa_b is None else swa_b[2],
                 prev_end_sp=(None if (use_cycle1 or not self._dcp_recon_prefill) else end_sp_a),
+                end_sp_override=(end_sp_b if self._dcp_dedup_prefill else None),
                 skip_kv_recon=bool(use_cycle1 and self._dcp_recon_prefill and not self._dcp_dedup_prefill),
                 prev_dedup=in_dedup_b,
                 extra_deps=(attn_part_a,) if self._dcp_dedup_prefill else (),
                 return_dedup=self._dcp_dedup_prefill,
+                zero_sp=zero_sp,
             )
             if self._dcp_dedup_prefill:
                 attn_part_b, out_topk_b, out_len_b, out_dedup_b = attn_res_b
@@ -2145,7 +2161,9 @@ class PreparedGlm54Stack:
                 _validate_active_width(idx_b.active_width, self.device, label="metadata")
 
         end_sp_a: torch.Tensor | None = None
+        end_sp_b: torch.Tensor | None = None
         chunk_end_sp: torch.Tensor | None = None
+        zero_sp: torch.Tensor | None = None
         if self._dcp_recon_prefill:
             _, end_sp_a = _compute_sp_bounds(
                 idx_a.positions, page_tokens=self.page_tokens, max_superpages=self._logical_blocks
@@ -2153,6 +2171,11 @@ class PreparedGlm54Stack:
             _, chunk_end_sp = _compute_sp_bounds(
                 indexed.positions, page_tokens=self.page_tokens, max_superpages=self._logical_blocks
             )
+            if self._dcp_dedup_prefill:
+                _, end_sp_b = _compute_sp_bounds(
+                    idx_b.positions, page_tokens=self.page_tokens, max_superpages=self._logical_blocks
+                )
+                zero_sp = torch.zeros((1,), dtype=torch.int32, device=self.device)
 
         hidden = self._embed(metadata)
         if self.vision is not None:
@@ -2167,6 +2190,8 @@ class PreparedGlm54Stack:
             idx_b,
             range(0, self.loop_start),
             end_sp_a=end_sp_a,
+            end_sp_b=end_sp_b,
+            zero_sp=zero_sp,
         )
 
         # 2. Loop cycle 0
@@ -2191,6 +2216,8 @@ class PreparedGlm54Stack:
             record_cycle0=first_cycle_topk_ab,
             record_cycle0_dedup=first_cycle_dedup_ab,
             end_sp_a=end_sp_a,
+            end_sp_b=end_sp_b,
+            zero_sp=zero_sp,
         )
         hidden_a = self.loop_gates[0].apply_residual(c0_in_a, hidden_a, beta0_a)
         hidden_b = self.loop_gates[0].apply_residual(c0_in_b, hidden_b, beta0_b)
@@ -2253,6 +2280,8 @@ class PreparedGlm54Stack:
             chunk_swa_caches=chunk_swa_caches,
             chunk_end_sp=chunk_end_sp,
             end_sp_a=end_sp_a,
+            end_sp_b=end_sp_b,
+            zero_sp=zero_sp,
         )
         hidden_a = self.loop_gates[1].apply_residual(c1_in_a, hidden_a, beta1_a)
         hidden_b = self.loop_gates[1].apply_residual(c1_in_b, hidden_b, beta1_b)
@@ -2273,6 +2302,8 @@ class PreparedGlm54Stack:
             prev_dedup_a=dd_a,
             prev_dedup_b=dd_b,
             end_sp_a=end_sp_a,
+            end_sp_b=end_sp_b,
+            zero_sp=zero_sp,
         )
         return torch.cat((hidden_a, hidden_b), dim=0)
 
@@ -2422,6 +2453,28 @@ class PreparedGlm54Stack:
         hoisted_dcp_visible = (
             self.dcp.shards.local_tokens(indexed.positions + 1) if tp6_dcp_decode else None
         )
+        hoisted_zero_sp: torch.Tensor | None = None
+        hoisted_dedup_end_sp: torch.Tensor | None = None
+        if use_dedup:
+            hoisted_zero_sp = torch.zeros((1,), dtype=torch.int32, device=hidden.device)
+            _, hoisted_dedup_end_sp = _compute_sp_bounds(
+                indexed.positions, page_tokens=self.page_tokens, max_superpages=self._logical_blocks
+            )
+        hoisted_dcp_tail_pad: DCPTailPad | None = None
+        if tp6_dcp_decode:
+            first_slice_rows = self.layers[0].attention.dcp_slice_rows if self.layers else 0
+            if first_slice_rows > 0:
+                tail_rows = int(hidden.shape[0]) % first_slice_rows
+                if tail_rows != 0:
+                    pad_rows = first_slice_rows - tail_rows
+                    head_counts = tuple(layer.attention.heads for layer in self.layers)
+                    hoisted_dcp_tail_pad = DCPTailPad.allocate(
+                        pad_rows,
+                        head_counts=head_counts,
+                        topk=INDEX_TOPK,
+                        swa_width=(self.loop_swa_window if self.cycle1_layers else None),
+                        device=hidden.device,
+                    )
         hoisted_indexer_page_table: torch.Tensor | None = None
         if getattr(self, "_functional", False) and self.mode == "decode" and not dcp_prefill and not dcp_decode:
             first_indexer = next(
@@ -2449,6 +2502,9 @@ class PreparedGlm54Stack:
                     defer_mlp_add=True,
                     dcp_visible=hoisted_dcp_visible,
                     indexer_page_table=hoisted_indexer_page_table,
+                    zero_sp=hoisted_zero_sp,
+                    end_sp_override=hoisted_dedup_end_sp,
+                    dcp_tail_pad=hoisted_dcp_tail_pad,
                 )
                 if use_dedup:
                     hidden, topk_indices, selected_lengths, dedup_bundle, pending_delta = layer_res
@@ -2468,6 +2524,9 @@ class PreparedGlm54Stack:
                     return_dedup=use_dedup,
                     dcp_visible=hoisted_dcp_visible,
                     indexer_page_table=hoisted_indexer_page_table,
+                    zero_sp=hoisted_zero_sp,
+                    end_sp_override=hoisted_dedup_end_sp,
+                    dcp_tail_pad=hoisted_dcp_tail_pad,
                 )
                 if use_dedup:
                     hidden, topk_indices, selected_lengths, dedup_bundle = layer_res
@@ -2502,6 +2561,9 @@ class PreparedGlm54Stack:
                     defer_mlp_add=True,
                     dcp_visible=hoisted_dcp_visible,
                     indexer_page_table=hoisted_indexer_page_table,
+                    zero_sp=hoisted_zero_sp,
+                    end_sp_override=hoisted_dedup_end_sp,
+                    dcp_tail_pad=hoisted_dcp_tail_pad,
                 )
                 if use_dedup:
                     hidden, topk_indices, selected_lengths, dedup_bundle, pending_delta = layer_res
@@ -2521,6 +2583,9 @@ class PreparedGlm54Stack:
                     return_dedup=use_dedup,
                     dcp_visible=hoisted_dcp_visible,
                     indexer_page_table=hoisted_indexer_page_table,
+                    zero_sp=hoisted_zero_sp,
+                    end_sp_override=hoisted_dedup_end_sp,
+                    dcp_tail_pad=hoisted_dcp_tail_pad,
                 )
                 if use_dedup:
                     hidden, topk_indices, selected_lengths, dedup_bundle = layer_res
@@ -2549,6 +2614,9 @@ class PreparedGlm54Stack:
                 recon_end_sp=full_end_sp,
                 first_cycle_dedup=first_cycle_dedup if use_dedup else None,
                 dcp_visible=hoisted_dcp_visible,
+                zero_sp=hoisted_zero_sp,
+                end_sp_override=hoisted_dedup_end_sp,
+                dcp_tail_pad=hoisted_dcp_tail_pad,
             )
         else:
             if dcp_decode:
@@ -2601,6 +2669,9 @@ class PreparedGlm54Stack:
                         defer_mlp_add=True,
                         dcp_visible=hoisted_dcp_visible,
                         eff_swa_lengths=hoisted_eff_swa_lengths,
+                        zero_sp=hoisted_zero_sp,
+                        end_sp_override=hoisted_dedup_end_sp,
+                        dcp_tail_pad=hoisted_dcp_tail_pad,
                     )
                 else:
                     hidden, _, _ = cycle1_layer(
@@ -2616,6 +2687,9 @@ class PreparedGlm54Stack:
                         prev_dedup=first_cycle_dedup[offset] if use_dedup else None,
                         dcp_visible=hoisted_dcp_visible,
                         eff_swa_lengths=hoisted_eff_swa_lengths,
+                        zero_sp=hoisted_zero_sp,
+                        end_sp_override=hoisted_dedup_end_sp,
+                        dcp_tail_pad=hoisted_dcp_tail_pad,
                     )
             if pending_delta is not None:
                 hidden = hidden + pending_delta
@@ -2643,6 +2717,9 @@ class PreparedGlm54Stack:
                     defer_mlp_add=True,
                     dcp_visible=hoisted_dcp_visible,
                     indexer_page_table=hoisted_indexer_page_table,
+                    zero_sp=hoisted_zero_sp,
+                    end_sp_override=hoisted_dedup_end_sp,
+                    dcp_tail_pad=hoisted_dcp_tail_pad,
                 )
                 if use_dedup:
                     hidden, topk_indices, selected_lengths, dedup_bundle, pending_delta = layer_res
@@ -2662,6 +2739,9 @@ class PreparedGlm54Stack:
                     return_dedup=use_dedup,
                     dcp_visible=hoisted_dcp_visible,
                     indexer_page_table=hoisted_indexer_page_table,
+                    zero_sp=hoisted_zero_sp,
+                    end_sp_override=hoisted_dedup_end_sp,
+                    dcp_tail_pad=hoisted_dcp_tail_pad,
                 )
                 if use_dedup:
                     hidden, topk_indices, selected_lengths, dedup_bundle = layer_res

@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 import torch
+from dataclasses import dataclass
+
 from b12x.attention import sparse_mla
 from b12x.attention._shared.mrope import compute_inv_freq, plan_mrope, run_mrope
 from b12x.attention.dsa_indexer import glm_unpooled
@@ -62,6 +64,51 @@ V_HEAD_DIM = 256
 ABSORBED_HEAD_DIM = KV_LORA_RANK + QK_ROPE_HEAD_DIM
 QKV_A_WIDTH = Q_LORA_RANK + KV_LORA_RANK + QK_ROPE_HEAD_DIM
 SUPPORTED_LOCAL_HEADS = (8, 16, 32, 64)
+
+
+@dataclass(frozen=True)
+class DCPTailPad:
+    """Per-step hoisted padding templates for TP6 DCP slice tails (``rows % dcp_slice_rows != 0``).
+
+    Avoids re-allocating identical zero/``-1`` pad tensors in every attention layer.
+    """
+
+    q_zeros_by_heads: tuple[tuple[int, torch.Tensor], ...]
+    idx_neg1: torch.Tensor
+    zero_1d: torch.Tensor
+    swa_neg1: torch.Tensor | None = None
+
+    def q_zeros(self, heads: int) -> torch.Tensor:
+        for h, tensor in self.q_zeros_by_heads:
+            if h == heads:
+                return tensor
+        raise KeyError(f"DCPTailPad missing q_zeros for local head count {heads}")
+
+    @classmethod
+    def allocate(
+        cls,
+        pad: int,
+        *,
+        head_counts: tuple[int, ...],
+        topk: int,
+        swa_width: int | None,
+        device: torch.device,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> DCPTailPad:
+        unique_heads = tuple(sorted(set(head_counts)))
+        return cls(
+            q_zeros_by_heads=tuple(
+                (h, torch.zeros((pad, h, ABSORBED_HEAD_DIM), dtype=dtype, device=device))
+                for h in unique_heads
+            ),
+            idx_neg1=torch.full((pad, topk), -1, dtype=torch.int32, device=device),
+            zero_1d=torch.zeros((pad,), dtype=torch.int32, device=device),
+            swa_neg1=(
+                None
+                if swa_width is None
+                else torch.full((pad, swa_width), -1, dtype=torch.int32, device=device)
+            ),
+        )
 
 
 def _output_width(weight) -> int:
@@ -1355,6 +1402,8 @@ class PreparedGlm54MLA:
         dcp_visible: torch.Tensor | None = None,
         indexer_page_table: torch.Tensor | None = None,
         eff_swa_lengths: torch.Tensor | None = None,
+        zero_sp: torch.Tensor | None = None,
+        dcp_tail_pad: DCPTailPad | None = None,
     ):
         return self.forward(
             source,
@@ -1378,6 +1427,8 @@ class PreparedGlm54MLA:
             dcp_visible=dcp_visible,
             indexer_page_table=indexer_page_table,
             eff_swa_lengths=eff_swa_lengths,
+            zero_sp=zero_sp,
+            dcp_tail_pad=dcp_tail_pad,
         )
 
     def forward(
@@ -1404,6 +1455,8 @@ class PreparedGlm54MLA:
         dcp_visible: torch.Tensor | None = None,
         indexer_page_table: torch.Tensor | None = None,
         eff_swa_lengths: torch.Tensor | None = None,
+        zero_sp: torch.Tensor | None = None,
+        dcp_tail_pad: DCPTailPad | None = None,
     ):
         if self.cache_only:
             raise RuntimeError("cache_only PreparedGlm54MLA only supports absorb()")
@@ -1640,7 +1693,11 @@ class PreparedGlm54MLA:
                                 selected_lengths,
                             ),
                         )
-                        zero_sp = torch.zeros((1,), dtype=torch.int32, device=device)
+                        zero_sp_t = (
+                            zero_sp
+                            if zero_sp is not None
+                            else torch.zeros((1,), dtype=torch.int32, device=device)
+                        )
                         if end_sp_override is not None:
                             full_end = end_sp_override
                         else:
@@ -1649,14 +1706,14 @@ class PreparedGlm54MLA:
                                 page_tokens=self.dcp_kv_recon.page_tokens,
                                 max_superpages=self._recon_max_superpages,
                             )
-                        cond_end = torch.where(dedup_bundle.overflow, full_end, zero_sp)
+                        cond_end = torch.where(dedup_bundle.overflow, full_end, zero_sp_t)
                         self.dcp_kv_recon.reconstruct_full(
                             self.cache,
                             metadata.block_table[:1],
                             metadata.positions,
                             recon_view,
                             dependencies=(recon_view, dedup_bundle.overflow, cond_end),
-                            start_sp=zero_sp,
+                            start_sp=zero_sp_t,
                             end_sp=cond_end,
                         )
                     resolved_main_cache = recon_view
@@ -1690,6 +1747,7 @@ class PreparedGlm54MLA:
                         swa_indices=swa_indices,
                         swa_lengths=swa_lengths,
                         eff_swa_lengths_override=eff_swa_lengths,
+                        dcp_tail_pad=dcp_tail_pad,
                     )
                     expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1)
                 elif self.attention.output is None and not self.attention.return_lse:
@@ -1883,6 +1941,7 @@ class PreparedGlm54MLA:
         swa_indices: torch.Tensor | None,
         swa_lengths: torch.Tensor | None,
         eff_swa_lengths_override: torch.Tensor | None = None,
+        dcp_tail_pad: DCPTailPad | None = None,
     ) -> torch.Tensor:
         assert self.dcp is not None
         assert self.dcp_q_gather is not None and self.dcp_lse_combine is not None
@@ -1913,25 +1972,29 @@ class PreparedGlm54MLA:
             if count < step:
                 pad = step - count
                 dev = absorbed_query.device
-                q_chunk = torch.cat(
-                    (q_chunk, torch.zeros((pad, self.heads, ABSORBED_HEAD_DIM), dtype=q_chunk.dtype, device=dev)),
-                    dim=0,
-                )
-                idx_chunk = torch.cat(
-                    (idx_chunk, torch.full((pad, idx_chunk.shape[1]), -1, dtype=idx_chunk.dtype, device=dev)),
-                    dim=0,
-                )
-                vis_chunk = torch.cat((vis_chunk, torch.zeros((pad,), dtype=vis_chunk.dtype, device=dev)), dim=0)
-                sel_chunk = torch.cat((sel_chunk, torch.zeros((pad,), dtype=sel_chunk.dtype, device=dev)), dim=0)
+                if (
+                    dcp_tail_pad is not None
+                    and dcp_tail_pad.zero_1d.shape == (pad,)
+                    and dcp_tail_pad.idx_neg1.shape == (pad, idx_chunk.shape[1])
+                ):
+                    q_pad = dcp_tail_pad.q_zeros(self.heads)
+                    idx_pad = dcp_tail_pad.idx_neg1
+                    zero_pad = dcp_tail_pad.zero_1d
+                    swa_pad = dcp_tail_pad.swa_neg1
+                else:
+                    q_pad = torch.zeros((pad, self.heads, ABSORBED_HEAD_DIM), dtype=q_chunk.dtype, device=dev)
+                    idx_pad = torch.full((pad, idx_chunk.shape[1]), -1, dtype=idx_chunk.dtype, device=dev)
+                    zero_pad = torch.zeros((pad,), dtype=vis_chunk.dtype, device=dev)
+                    swa_pad = None
+                q_chunk = torch.cat((q_chunk, q_pad), dim=0)
+                idx_chunk = torch.cat((idx_chunk, idx_pad), dim=0)
+                vis_chunk = torch.cat((vis_chunk, zero_pad), dim=0)
+                sel_chunk = torch.cat((sel_chunk, zero_pad), dim=0)
                 if swa_i_chunk is not None and swa_l_chunk is not None:
-                    swa_i_chunk = torch.cat(
-                        (swa_i_chunk, torch.full((pad, swa_i_chunk.shape[1]), -1, dtype=swa_i_chunk.dtype, device=dev)),
-                        dim=0,
-                    )
-                    swa_l_chunk = torch.cat(
-                        (swa_l_chunk, torch.zeros((pad,), dtype=swa_l_chunk.dtype, device=dev)),
-                        dim=0,
-                    )
+                    if swa_pad is None or swa_pad.shape != (pad, swa_i_chunk.shape[1]):
+                        swa_pad = torch.full((pad, swa_i_chunk.shape[1]), -1, dtype=swa_i_chunk.dtype, device=dev)
+                    swa_i_chunk = torch.cat((swa_i_chunk, swa_pad), dim=0)
+                    swa_l_chunk = torch.cat((swa_l_chunk, zero_pad), dim=0)
             q_32 = self.dcp_q_gather(q_chunk)
             if use_fused_attend_rs:
                 if self.dual_bank:
@@ -2065,6 +2128,7 @@ __all__ = [
     "Q_LORA_RANK",
     "SUPPORTED_LOCAL_HEADS",
     "V_HEAD_DIM",
+    "DCPTailPad",
     "MLAScratch",
     "PreparedGlm54MLA",
 ]

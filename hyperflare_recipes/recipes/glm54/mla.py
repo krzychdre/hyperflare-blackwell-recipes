@@ -9,7 +9,6 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 import torch
-from dataclasses import dataclass
 
 from b12x.attention import sparse_mla
 from b12x.attention._shared.mrope import compute_inv_freq, plan_mrope, run_mrope
@@ -1970,31 +1969,13 @@ class PreparedGlm54MLA:
             swa_i_chunk = None if swa_indices is None else swa_indices[start:end]
             swa_l_chunk = None if eff_swa_lengths is None else eff_swa_lengths[start:end]
             if count < step:
-                pad = step - count
-                dev = absorbed_query.device
-                if (
-                    dcp_tail_pad is not None
-                    and dcp_tail_pad.zero_1d.shape == (pad,)
-                    and dcp_tail_pad.idx_neg1.shape == (pad, idx_chunk.shape[1])
-                ):
-                    q_pad = dcp_tail_pad.q_zeros(self.heads)
-                    idx_pad = dcp_tail_pad.idx_neg1
-                    zero_pad = dcp_tail_pad.zero_1d
-                    swa_pad = dcp_tail_pad.swa_neg1
-                else:
-                    q_pad = torch.zeros((pad, self.heads, ABSORBED_HEAD_DIM), dtype=q_chunk.dtype, device=dev)
-                    idx_pad = torch.full((pad, idx_chunk.shape[1]), -1, dtype=idx_chunk.dtype, device=dev)
-                    zero_pad = torch.zeros((pad,), dtype=vis_chunk.dtype, device=dev)
-                    swa_pad = None
-                q_chunk = torch.cat((q_chunk, q_pad), dim=0)
-                idx_chunk = torch.cat((idx_chunk, idx_pad), dim=0)
-                vis_chunk = torch.cat((vis_chunk, zero_pad), dim=0)
-                sel_chunk = torch.cat((sel_chunk, zero_pad), dim=0)
+                q_chunk = torch.cat((q_chunk, dcp_tail_pad.q_zeros(self.heads)), dim=0)
+                idx_chunk = torch.cat((idx_chunk, dcp_tail_pad.idx_neg1), dim=0)
+                vis_chunk = torch.cat((vis_chunk, dcp_tail_pad.zero_1d), dim=0)
+                sel_chunk = torch.cat((sel_chunk, dcp_tail_pad.zero_1d), dim=0)
                 if swa_i_chunk is not None and swa_l_chunk is not None:
-                    if swa_pad is None or swa_pad.shape != (pad, swa_i_chunk.shape[1]):
-                        swa_pad = torch.full((pad, swa_i_chunk.shape[1]), -1, dtype=swa_i_chunk.dtype, device=dev)
-                    swa_i_chunk = torch.cat((swa_i_chunk, swa_pad), dim=0)
-                    swa_l_chunk = torch.cat((swa_l_chunk, zero_pad), dim=0)
+                    swa_i_chunk = torch.cat((swa_i_chunk, dcp_tail_pad.swa_neg1), dim=0)
+                    swa_l_chunk = torch.cat((swa_l_chunk, dcp_tail_pad.zero_1d), dim=0)
             q_32 = self.dcp_q_gather(q_chunk)
             if use_fused_attend_rs:
                 if self.dual_bank:

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU-only unit tests for Round 9 GLM-5.4 prefill/decode hoisting and chunk=16384 geometry."""
+"""CPU-only unit tests for GLM-5.4 prefill/decode hoisting and chunk=16384 geometry."""
 
 from __future__ import annotations
 
@@ -108,11 +108,12 @@ def _make_stub_dcp_mla(*, heads: int, dual_bank: bool, slice_rows: int = 64):
     return obj, recorded_calls
 
 
-def test_attend_dcp_functional_tail_pad_bit_exact_single_and_dual_bank():
+def test_attend_dcp_functional_pads_tail_slice_from_template():
     torch.manual_seed(0)
     rows = 96
     step = 64
-    pad = step - (rows % step)
+    count = rows % step
+    pad = step - count
     for dual_bank in (False, True):
         for heads in (8, 16):
             mla, calls = _make_stub_dcp_mla(heads=heads, dual_bank=dual_bank, slice_rows=step)
@@ -124,24 +125,13 @@ def test_attend_dcp_functional_tail_pad_bit_exact_single_and_dual_bank():
             swa_l = torch.randint(0, LOOP_SWA_WINDOW, (rows,), dtype=torch.int32) if dual_bank else None
             tail_pad = DCPTailPad.allocate(
                 pad,
-                head_counts=(8, 16),
+                head_counts=(heads,),
                 topk=INDEX_TOPK,
                 swa_width=(LOOP_SWA_WINDOW if dual_bank else None),
                 device=torch.device("cpu"),
             )
-            out_ref = mla._attend_dcp_functional(
-                q,
-                idx,
-                vis,
-                sel,
-                resolved_extra_cache=None,
-                swa_indices=swa_i,
-                swa_lengths=swa_l,
-                dcp_tail_pad=None,
-            )
-            ref_calls = list(calls)
-            calls.clear()
-            out_hoisted = mla._attend_dcp_functional(
+
+            mla._attend_dcp_functional(
                 q,
                 idx,
                 vis,
@@ -151,11 +141,26 @@ def test_attend_dcp_functional_tail_pad_bit_exact_single_and_dual_bank():
                 swa_lengths=swa_l,
                 dcp_tail_pad=tail_pad,
             )
-            assert torch.equal(out_ref, out_hoisted)
-            assert len(ref_calls) == len(calls) == 2
-            for r_args, h_args in zip(ref_calls, calls, strict=True):
-                for r_t, h_t in zip(r_args, h_args, strict=True):
-                    assert torch.equal(r_t, h_t)
+
+            assert len(calls) == 2
+            full_slice, tail_slice = calls
+            assert full_slice[0].shape[0] == step
+            assert torch.equal(tail_slice[0][:count], q[step:].repeat(1, 3, 1)[:, :32, :])
+            assert torch.equal(tail_slice[1][:count], idx[step:])
+            assert torch.equal(tail_slice[2][:count], vis[step:])
+            assert torch.equal(tail_slice[3][:count], sel[step:])
+            assert torch.count_nonzero(tail_slice[0][count:]) == 0
+            assert torch.equal(tail_slice[1][count:], torch.full((pad, INDEX_TOPK), -1, dtype=torch.int32))
+            assert torch.equal(tail_slice[2][count:], torch.zeros((pad,), dtype=torch.int32))
+            assert torch.equal(tail_slice[3][count:], torch.zeros((pad,), dtype=torch.int32))
+            if dual_bank:
+                assert torch.equal(
+                    tail_slice[4][count:], torch.full((pad, LOOP_SWA_WINDOW), -1, dtype=torch.int32)
+                )
+                assert torch.equal(tail_slice[5][count:], torch.zeros((pad,), dtype=torch.int32))
+            else:
+                assert tail_slice[4].numel() == 0
+                assert tail_slice[5].numel() == 0
 
 
 def test_mla_dedup_prefill_hoists_zero_sp_and_end_sp_override():
